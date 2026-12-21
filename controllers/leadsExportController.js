@@ -51,8 +51,10 @@ const CRLF = "\r\n";
 
 function csvEscape(value) {
   if (value === null || value === undefined) return "";
-  const s = String(value);
+  let s = String(value);
   if (s === "") return "";
+  // Spreadsheets run text that starts like this as a formula. The quote makes it plain text.
+  if (/^[=+\-@\t\r\n]/.test(s)) s = `'${s}`;
   const needsQuote = /[",\r\n]/.test(s);
   const safe = s.replace(/"/g, '""');
   return needsQuote ? `"${safe}"` : safe;
@@ -126,14 +128,15 @@ const exportDownload = async (req, res) => {
     writeCsvHeader(res);
 
     const PAGE_SIZE = 5000;
-    let offset = 0;
+    let lastId = 0;
 
     while (true) {
       const rows = await Lead.findAll({
-        where,
+        // Continuing after the last id leaves no gaps when leads are added or deleted meanwhile.
+        where: { ...where, id: { [Op.gt]: lastId } },
         include,
+        order: [["id", "ASC"]],
         limit: PAGE_SIZE,
-        offset,
         attributes: ["id", "first_name", "last_name", "company", "email", "phone", "country", "status_id", "source_id"],
       });
 
@@ -143,19 +146,16 @@ const exportDownload = async (req, res) => {
         res.write(leadToCsvRow(l));
       }
 
-      offset += PAGE_SIZE;
+      lastId = rows[rows.length - 1].id;
     }
 
     res.end();
   } catch (err) {
     console.error("ExportDownload Error:", err);
-    if (!res.headersSent) {
-      return resError(res, "Failed to generate export", 500);
-    } else {
-      try {
-        res.end();
-      } catch (_) {}
-    }
+    if (!res.headersSent) return resError(res, "Failed to generate export", 500);
+
+    // Part of the file is already sent. Breaking the connection makes the download fail instead of looking complete.
+    res.destroy();
   }
 };
 

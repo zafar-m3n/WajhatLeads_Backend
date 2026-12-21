@@ -1,7 +1,7 @@
 const { Op, UniqueConstraintError } = require("sequelize");
 const validator = require("validator");
 const { Lead, LeadStatus, LeadSource, LeadNote } = require("../models");
-const { resError } = require("../utils/responseUtil");
+const { resSuccess, resError } = require("../utils/responseUtil");
 const { normalizeEmail, normalizePhone, assignLeads, syncSales } = require("../utils/leadUtil");
 
 const BATCH_SIZE = 300;
@@ -38,7 +38,20 @@ const importLeads = async (req, res) => {
     const { leads, fallback_source, is_new_source } = req.body;
 
     if (!Array.isArray(leads) || leads.length === 0) {
-      return res.status(400).json({ success: false, error: "No leads provided." });
+      return resError(res, "No leads provided.", 400);
+    }
+
+    const statuses = await LeadStatus.findAll();
+    const statusMap = new Map();
+
+    for (const s of statuses) {
+      if (s.label) statusMap.set(sanitizeStr(s.label).toLowerCase(), s);
+      if (s.value) statusMap.set(sanitizeStr(s.value).toLowerCase(), s);
+    }
+
+    const defaultStatus = statusMap.get("new");
+    if (!defaultStatus) {
+      return resError(res, 'The "New" status is missing. Add it in Settings, then import again.', 400);
     }
 
     const sequelizeInstance = Lead.sequelize;
@@ -89,16 +102,7 @@ const importLeads = async (req, res) => {
       throw err;
     }
 
-    const [statuses, sources] = await Promise.all([LeadStatus.findAll(), LeadSource.findAll()]);
-
-    const statusMap = new Map();
-
-    for (const s of statuses) {
-      if (s.label) statusMap.set(sanitizeStr(s.label).toLowerCase(), s);
-      if (s.value) statusMap.set(sanitizeStr(s.value).toLowerCase(), s);
-    }
-
-    const defaultStatus = statusMap.get("new") || null;
+    const sources = await LeadSource.findAll();
 
     const sourceMap = new Map();
 
@@ -165,13 +169,13 @@ const importLeads = async (req, res) => {
         return;
       }
 
-      if (email) seenEmails.add(email);
-
       if (phone && seenPhones.has(phone)) {
         notes.push({ index: idx, phone: phoneRaw, note: "duplicate_phone_in_file" });
         return;
       }
 
+      // Only now, so a skipped row does not block a later one.
+      if (email) seenEmails.add(email);
       if (phone) seenPhones.add(phone);
 
       let st = null;
@@ -199,7 +203,7 @@ const importLeads = async (req, res) => {
         email,
         phone,
         country: country || null,
-        status_id: st ? st.id : null,
+        status_id: st.id,
         source_id: src ? src.id : null,
         _noteBody: noteBody,
         created_by: req.user?.id || null,
@@ -208,15 +212,11 @@ const importLeads = async (req, res) => {
     });
 
     if (prepared.length === 0) {
-      return res.status(400).json({
-        success: false,
-        error: "No valid rows to import.",
-        details: { notes },
-      });
+      return resError(res, "No valid rows to import.", 400, { notes });
     }
 
     const batches = chunkArray(prepared, BATCH_SIZE);
-    const createdLeads = [];
+    let inserted = 0;
 
     for (const batch of batches) {
       const batchTransaction = await sequelizeInstance.transaction();
@@ -303,7 +303,7 @@ const importLeads = async (req, res) => {
 
         await batchTransaction.commit();
 
-        createdLeads.push(...batchCreatedLeads);
+        inserted += batchCreatedLeads.length;
       } catch (err) {
         // The database has already cancelled it when two imports block each other.
         if (!batchTransaction.finished) await batchTransaction.rollback();
@@ -311,25 +311,19 @@ const importLeads = async (req, res) => {
       }
     }
 
-    if (createdLeads.length === 0) {
-      return res.status(409).json({
-        success: false,
-        error: "All rows are duplicates or invalid.",
-        details: { notes },
-      });
+    if (inserted === 0) {
+      return resError(res, "All rows are duplicates or invalid.", 409, { notes });
     }
 
-    return res.status(201).json({
-      success: true,
-      message: `${createdLeads.length} leads imported successfully.`,
-      summary: {
-        attempted: leads.length,
-        inserted: createdLeads.length,
-        duplicates_or_skipped: notes.length,
+    return resSuccess(
+      res,
+      {
+        message: `${inserted} leads imported successfully.`,
+        summary: { attempted: leads.length, inserted, duplicates_or_skipped: notes.length },
+        notes,
       },
-      notes,
-      data: createdLeads,
-    });
+      201,
+    );
   } catch (err) {
     if (err instanceof UniqueConstraintError || err.original?.code === "ER_LOCK_DEADLOCK") {
       return resError(
@@ -339,13 +333,13 @@ const importLeads = async (req, res) => {
       );
     }
     console.error("Import Error:", err);
-    return res.status(500).json({ success: false, error: "Error importing leads." });
+    return resError(res, "Error importing leads.", 500);
   }
 };
 
 const getTemplateSchema = async (req, res) => {
   try {
-    return res.json({
+    return resSuccess(res, {
       fields: ["first_name", "last_name", "company", "email", "phone", "country", "status", "source", "notes"],
       defaults: {
         status: "New",
@@ -371,7 +365,7 @@ const getTemplateSchema = async (req, res) => {
     });
   } catch (err) {
     console.error("Schema Error:", err);
-    return res.status(500).json({ success: false, error: "Could not fetch template schema." });
+    return resError(res, "Could not fetch template schema.", 500);
   }
 };
 
