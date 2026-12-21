@@ -1,10 +1,10 @@
 const { Op, UniqueConstraintError } = require("sequelize");
 const validator = require("validator");
-const { Lead, LeadStatus, LeadSource, User, LeadNote } = require("../models");
+const { Lead, LeadStatus, LeadSource, User, Role, LeadNote } = require("../models");
 const { sequelize } = require("../config/database");
 const { resSuccess, resError } = require("../utils/responseUtil");
 const { normalizeEmail, normalizePhone, assignLeads, syncSales } = require("../utils/leadUtil");
-const { getVisibleUserIds, canAccessLead, findAssignableUsers } = require("../utils/accessUtil");
+const { UNASSIGNED_LEADS, getVisibleUserIds, canAccessLead, findAssignableUsers } = require("../utils/accessUtil");
 const { dayStart, dayEnd } = require("../utils/dateUtil");
 const { parsePaging } = require("../utils/pagingUtil");
 
@@ -136,14 +136,10 @@ const getLeads = async (req, res) => {
     const assignedFrom = dayStart(assigned_from);
     const assignedTo = dayEnd(assigned_to);
 
-    const parsedAssigneeIds = assignee_ids
-      ? assignee_ids
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .map(Number)
-          .filter(Boolean)
-      : [];
+    const assigneeIds = String(assignee_ids || "")
+      .split(",")
+      .map((id) => id.trim())
+      .filter(Boolean);
 
     // The id comes last, so leads with equal values keep their place between pages.
     const order = [["id", "ASC"]];
@@ -153,10 +149,13 @@ const getLeads = async (req, res) => {
 
     // The filter can only narrow what the user may see, never widen it.
     const visibleUserIds = await getVisibleUserIds(req.user);
-    const assigneeLimits = [visibleUserIds, parsedAssigneeIds.length > 0 && parsedAssigneeIds]
-      .filter(Boolean)
-      .map((ids) => ({ [Op.in]: ids }));
-    if (assigneeLimits.length > 0) where.assignee_id = { [Op.and]: assigneeLimits };
+    if (visibleUserIds) where[Op.and] = [{ assignee_id: visibleUserIds }];
+
+    if (assigneeIds.length > 0) {
+      const wanted = [{ assignee_id: assigneeIds.map(Number).filter(Boolean) }];
+      if (assigneeIds.includes("unassigned")) wanted.push(UNASSIGNED_LEADS);
+      where[Op.and] = [...(where[Op.and] || []), { [Op.or]: wanted }];
+    }
 
     if (assignedFrom || assignedTo) {
       where.assigned_at = {
@@ -172,7 +171,12 @@ const getLeads = async (req, res) => {
         { model: LeadSource, attributes: ["id", "value", "label"] },
         { model: User, as: "creator", attributes: ["id", "full_name", "email"] },
         { model: User, as: "updater", attributes: ["id", "full_name", "email"] },
-        { model: User, as: "assignee", attributes: ["id", "full_name", "email", "role_id"] },
+        {
+          model: User,
+          as: "assignee",
+          attributes: ["id", "full_name", "email", "role_id"],
+          include: [{ model: Role, attributes: [] }],
+        },
       ],
       distinct: true,
       col: "id",

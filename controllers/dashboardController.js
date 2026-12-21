@@ -1,7 +1,7 @@
 const { Lead, LeadStatus, LeadSource, User, Role } = require("../models");
 const { Op, fn, col, literal } = require("sequelize");
 const { resSuccess, resError } = require("../utils/responseUtil");
-const { getVisibleUserIds } = require("../utils/accessUtil");
+const { UNASSIGNED_LEADS, getVisibleUserIds } = require("../utils/accessUtil");
 const { UTC_OFFSET_HOURS, toDay, dayStart } = require("../utils/dateUtil");
 const { clamp } = require("../utils/pagingUtil");
 
@@ -83,9 +83,8 @@ const getAdminSummary = async (req, res) => {
 
     const totalLeads = await Lead.count();
 
-    // New and imported leads start with an admin, so held by an admin means nobody works on it yet.
     const unassignedLeads = await Lead.count({
-      where: { [Op.or]: [{ assignee_id: null }, { "$assignee.Role.value$": "admin" }] },
+      where: UNASSIGNED_LEADS,
       include: [{ model: User, as: "assignee", attributes: [], include: [{ model: Role, attributes: [] }] }],
     });
 
@@ -130,7 +129,7 @@ const getAdminSummary = async (req, res) => {
 
 /**
  * GET /api/v1/dashboard/summary/manager?recentLimit=5
- * Returns: { self_leads, team_leads, leads_by_member, recent_team_leads }
+ * Returns: { self_leads, team_leads, leads_by_status, leads_by_member, recent_team_leads }
  * NOTE: leads_by_member includes ALL team members (zero-filled).
  */
 const getManagerSummary = async (req, res) => {
@@ -142,9 +141,16 @@ const getManagerSummary = async (req, res) => {
     const assignee_ids = await getVisibleUserIds(req.user);
 
     // Counts
-    const [self_leads, team_leads] = await Promise.all([
+    const [self_leads, team_leads, allStatuses, statusRows] = await Promise.all([
       Lead.count({ where: { assignee_id: manager_id } }),
       Lead.count({ where: { assignee_id: assignee_ids } }),
+      LeadStatus.findAll({ attributes: ["id", "value", "label"], order: [["id", "ASC"]] }),
+      Lead.findAll({
+        attributes: ["status_id", [fn("COUNT", col("id")), "count"]],
+        where: { assignee_id: assignee_ids },
+        group: ["status_id"],
+        raw: true,
+      }),
     ]);
 
     // ------- Leads by member (normalize to include ALL team members with 0s) -------
@@ -194,6 +200,7 @@ const getManagerSummary = async (req, res) => {
     return resSuccess(res, {
       self_leads,
       team_leads,
+      leads_by_status: normalizeStatusBreakdown(allStatuses, statusRows),
       leads_by_member,
       recent_team_leads,
     });

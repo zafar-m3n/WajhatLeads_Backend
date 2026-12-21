@@ -1,6 +1,10 @@
 const { Op } = require("sequelize");
 const { User, Role, TeamMember, TeamManager } = require("../models");
 
+// New and imported leads start with an admin, so held by an admin means nobody works on it yet.
+// The query must include the assignee and their Role.
+const UNASSIGNED_LEADS = { [Op.or]: [{ assignee_id: null }, { "$assignee.Role.value$": "admin" }] };
+
 const getManagedTeamIds = async (managerId, transaction) => {
   const rows = await TeamManager.findAll({
     where: { manager_id: managerId },
@@ -51,4 +55,11 @@ const findAssignableUsers = async (user, { bulk = false } = {}) => {
   });
 };
 
-module.exports = { getManagedTeamIds, getVisibleUserIds, canAccessLeads, canAccessLead, findAssignableUsers };
+module.exports = {
+  UNASSIGNED_LEADS,
+  getManagedTeamIds,
+  getVisibleUserIds,
+  canAccessLeads,
+  canAccessLead,
+  findAssignableUsers,
+};
