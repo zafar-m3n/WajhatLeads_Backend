@@ -3,13 +3,11 @@ const express = require("express");
 const {
   // Lead Sources
   listLeadSources,
-  getLeadSource,
   createLeadSource,
   updateLeadSource,
   deleteLeadSource,
   // Lead Statuses
   listLeadStatuses,
-  getLeadStatus,
   createLeadStatus,
   updateLeadStatus,
   deleteLeadStatus,
@@ -26,9 +24,6 @@ const router = express.Router();
 // ✅ List/search/paginate lead sources
 router.get("/lead/sources", authMiddleware, roleMiddleware(["admin"]), listLeadSources);
 
-// ✅ Get single lead source by id
-router.get("/lead/sources/:id", authMiddleware, roleMiddleware(["admin"]), getLeadSource);
-
 // ✅ Create lead source
 router.post("/lead/sources", authMiddleware, roleMiddleware(["admin"]), createLeadSource);
 
@@ -44,9 +39,6 @@ router.delete("/lead/sources/:id", authMiddleware, roleMiddleware(["admin"]), de
 
 // ✅ List/search/paginate lead statuses
 router.get("/lead/statuses", authMiddleware, roleMiddleware(["admin"]), listLeadStatuses);
-
-// ✅ Get single lead status by id
-router.get("/lead/statuses/:id", authMiddleware, roleMiddleware(["admin"]), getLeadStatus);
 
 // ✅ Create lead status
 router.post("/lead/statuses", authMiddleware, roleMiddleware(["admin"]), createLeadStatus);

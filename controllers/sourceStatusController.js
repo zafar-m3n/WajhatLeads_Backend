@@ -63,20 +63,6 @@ const listLeadSources = async (req, res) => {
 };
 
 /**
- * GET /api/v1/admin/lead-sources/:id
- */
-const getLeadSource = async (req, res) => {
-  try {
-    const item = await LeadSource.findByPk(req.params.id);
-    if (!item) return resError(res, "Lead source not found.", 404);
-    return resSuccess(res, item);
-  } catch (err) {
-    console.error("getLeadSource error:", err);
-    return resError(res, "Failed to fetch lead source.", 500);
-  }
-};
-
-/**
  * POST /api/v1/admin/lead-sources
  * Body: { label }
  * - value is generated from label
@@ -192,20 +178,6 @@ const listLeadStatuses = async (req, res) => {
 };
 
 /**
- * GET /api/v1/admin/lead-statuses/:id
- */
-const getLeadStatus = async (req, res) => {
-  try {
-    const item = await LeadStatus.findByPk(req.params.id);
-    if (!item) return resError(res, "Lead status not found.", 404);
-    return resSuccess(res, item);
-  } catch (err) {
-    console.error("getLeadStatus error:", err);
-    return resError(res, "Failed to fetch lead status.", 500);
-  }
-};
-
-/**
  * POST /api/v1/admin/lead-statuses
  * Body: { label }
  * - value is generated from label
@@ -297,13 +269,11 @@ const deleteLeadStatus = async (req, res) => {
 module.exports = {
   // sources
   listLeadSources,
-  getLeadSource,
   createLeadSource,
   updateLeadSource,
   deleteLeadSource,
   // statuses
   listLeadStatuses,
-  getLeadStatus,
   createLeadStatus,
   updateLeadStatus,
   deleteLeadStatus,
