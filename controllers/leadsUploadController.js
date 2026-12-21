@@ -2,7 +2,7 @@ const { Op, UniqueConstraintError } = require("sequelize");
 const validator = require("validator");
 const { Lead, LeadStatus, LeadSource, LeadNote } = require("../models");
 const { resError } = require("../utils/responseUtil");
-const { normalizeEmail, normalizePhone, assignLeads } = require("../utils/leadUtil");
+const { normalizeEmail, normalizePhone, assignLeads, syncSales } = require("../utils/leadUtil");
 
 const BATCH_SIZE = 300;
 
@@ -273,12 +273,14 @@ const importLeads = async (req, res) => {
         );
 
         if (req.user?.id && batchCreatedLeads.length) {
+          const leadIds = batchCreatedLeads.map((l) => l.id);
           await assignLeads({
-            leadIds: batchCreatedLeads.map((l) => l.id),
+            leadIds,
             assigneeId: req.user.id,
             assignedBy: req.user.id,
             transaction: batchTransaction,
           });
+          await syncSales({ leadIds, transaction: batchTransaction });
         }
 
         const notesPayload = [];

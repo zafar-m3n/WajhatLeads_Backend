@@ -3,8 +3,9 @@ const validator = require("validator");
 const { Lead, LeadStatus, LeadSource, User, LeadNote } = require("../models");
 const { sequelize } = require("../config/database");
 const { resSuccess, resError } = require("../utils/responseUtil");
-const { normalizeEmail, normalizePhone, assignLeads } = require("../utils/leadUtil");
+const { normalizeEmail, normalizePhone, assignLeads, syncSales } = require("../utils/leadUtil");
 const { getVisibleUserIds, canAccessLead, findAssignableUsers } = require("../utils/accessUtil");
+const { dayStart, dayEnd } = require("../utils/dateUtil");
 
 const DUPLICATE_LEAD_MESSAGE = "Lead with same email or phone already exists";
 
@@ -52,6 +53,7 @@ const createLead = async (req, res) => {
         assignedBy: req.user.id,
         transaction: t,
       });
+      await syncSales({ leadIds: [created.id], transaction: t });
 
       if (typeof notes === "string" && notes.trim().length > 0) {
         const note = await LeadNote.create(
@@ -131,22 +133,8 @@ const getLeads = async (req, res) => {
       where[Op.or] = orClauses;
     }
 
-    let assignedFrom = null;
-    let assignedTo = null;
-
-    if (assigned_from) {
-      const d = new Date(assigned_from);
-      if (!isNaN(d)) {
-        assignedFrom = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0, 0));
-      }
-    }
-
-    if (assigned_to) {
-      const d = new Date(assigned_to);
-      if (!isNaN(d)) {
-        assignedTo = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 23, 59, 59, 999));
-      }
-    }
+    const assignedFrom = dayStart(assigned_from);
+    const assignedTo = dayEnd(assigned_to);
 
     const parsedAssigneeIds = assignee_ids
       ? assignee_ids
@@ -282,6 +270,7 @@ const updateLead = async (req, res) => {
 
     await sequelize.transaction(async (t) => {
       await lead.save({ transaction: t });
+      await syncSales({ leadIds: [lead.id], transaction: t });
 
       if (typeof notes === "string" && notes.trim().length > 0) {
         const notePayload = {

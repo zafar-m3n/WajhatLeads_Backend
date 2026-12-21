@@ -65,6 +65,15 @@ const Lead = sequelize.define(
       type: DataTypes.DATE,
       allowNull: true,
     },
+    converted_at: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
+    converted_by: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+      references: { model: "users", key: "id" },
+    },
     created_at: {
       type: DataTypes.DATE,
       allowNull: false,

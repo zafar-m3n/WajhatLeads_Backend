@@ -2,7 +2,7 @@ const { Op } = require("sequelize");
 const { Lead, LeadAssignment, LeadSource, LeadStatus } = require("../models");
 const { sequelize } = require("../config/database");
 const { resSuccess, resError } = require("../utils/responseUtil");
-const { assignLeads } = require("../utils/leadUtil");
+const { assignLeads, syncSales } = require("../utils/leadUtil");
 const { canAccessLeads, findAssignableUsers } = require("../utils/accessUtil");
 
 const OUTSIDE_TEAM_MESSAGE = "Some of these leads are outside your team. Nothing was changed.";
@@ -83,6 +83,7 @@ const bulkAssign = async (req, res) => {
             { status_id, updated_by: actorId },
             { where: { id: { [Op.in]: idsToAssign } }, transaction: t }
           );
+          await syncSales({ leadIds: idsToAssign, transaction: t });
           statusUpdated = count;
         }
       });
@@ -258,6 +259,7 @@ const bulkUpdateStatus = async (req, res) => {
         { status_id, updated_by: actorId },
         { where: { id: { [Op.in]: idsToUpdate } }, transaction: t }
       );
+      await syncSales({ leadIds: idsToUpdate, transaction: t });
       updated = count;
     }
 

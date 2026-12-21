@@ -1,5 +1,5 @@
-const { col } = require("sequelize");
-const { Lead, LeadAssignment } = require("../models");
+const { col, Op } = require("sequelize");
+const { Lead, LeadAssignment, LeadStatus } = require("../models");
 
 const MIN_PHONE_DIGITS = 5;
 const ASSIGNMENT_BATCH_SIZE = 1000;
@@ -39,4 +39,21 @@ const assignLeads = async ({ leadIds, assigneeId, assignedBy, transaction }) => 
   return history;
 };
 
-module.exports = { normalizeEmail, normalizePhone, assignLeads };
+// Call after every status change. Records the sale when a lead becomes a customer, and clears it when it stops
+// being one. A lead that is already a customer keeps its first date and seller.
+const syncSales = async ({ leadIds, transaction }) => {
+  const customer = await LeadStatus.findOne({ where: { value: "customer" }, attributes: ["id"], transaction });
+  if (!customer) return;
+
+  const updated_at = col("updated_at");
+  await Lead.update(
+    { converted_at: new Date(), converted_by: col("assignee_id"), updated_at },
+    { where: { id: leadIds, status_id: customer.id, converted_at: null }, transaction },
+  );
+  await Lead.update(
+    { converted_at: null, converted_by: null, updated_at },
+    { where: { id: leadIds, status_id: { [Op.ne]: customer.id }, converted_at: { [Op.ne]: null } }, transaction },
+  );
+};
+
+module.exports = { normalizeEmail, normalizePhone, assignLeads, syncSales };
