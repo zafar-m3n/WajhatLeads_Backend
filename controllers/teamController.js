@@ -3,6 +3,7 @@ const { UniqueConstraintError } = require("sequelize");
 const { sequelize } = require("../config/database");
 const { Team, TeamMember, TeamManager, User } = require("../models");
 const { resSuccess, resError } = require("../utils/responseUtil");
+const { parsePaging } = require("../utils/pagingUtil");
 const { getManagedTeamIds } = require("../utils/accessUtil");
 
 const findActiveUserIds = async (ids) => {
@@ -75,14 +76,7 @@ const createTeam = async (req, res) => {
  */
 const getTeams = async (req, res) => {
   try {
-    let { page = 1, limit = 10 } = req.query;
-
-    page = parseInt(page, 10);
-    limit = parseInt(limit, 10);
-    if (Number.isNaN(page) || page < 1) page = 1;
-    if (Number.isNaN(limit) || limit < 1) limit = 10;
-
-    const offset = (page - 1) * limit;
+    const { page, limit, offset } = parsePaging(req.query);
 
     const where = req.user.role === "admin" ? {} : { id: await getManagedTeamIds(req.user.id) };
 

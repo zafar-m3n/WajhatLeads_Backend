@@ -3,6 +3,9 @@ const { Op, fn, col, literal } = require("sequelize");
 const { resSuccess, resError } = require("../utils/responseUtil");
 const { getVisibleUserIds } = require("../utils/accessUtil");
 const { UTC_OFFSET_HOURS, toDay, dayStart } = require("../utils/dateUtil");
+const { clamp } = require("../utils/pagingUtil");
+
+const MAX_RECENT = 50;
 
 // ==============================
 // Shared helpers
@@ -70,7 +73,7 @@ const findRecentAssignments = async (userId, limit) => {
  */
 const getAdminSummary = async (req, res) => {
   try {
-    const recentLimit = Number(req.query.recentLimit) > 0 ? Number(req.query.recentLimit) : 10;
+    const recentLimit = clamp(req.query.recentLimit, MAX_RECENT, 10);
 
     // Fetch master lists (for zero-filling)
     const [allStatuses, allSources] = await Promise.all([
@@ -132,7 +135,7 @@ const getAdminSummary = async (req, res) => {
  */
 const getManagerSummary = async (req, res) => {
   try {
-    const recentLimit = Number(req.query.recentLimit) > 0 ? Number(req.query.recentLimit) : 10;
+    const recentLimit = clamp(req.query.recentLimit, MAX_RECENT, 10);
     const manager_id = req.user.id;
 
     // Resolve manager scope (self + team members)
@@ -205,7 +208,7 @@ const getManagerSummary = async (req, res) => {
  */
 const getSalesRepSummary = async (req, res) => {
   try {
-    const recentLimit = Number(req.query.recentLimit) > 0 ? Number(req.query.recentLimit) : 8;
+    const recentLimit = clamp(req.query.recentLimit, MAX_RECENT, 8);
     const userId = req.user.id;
 
     // Master lists (for zero-filling + metadata)

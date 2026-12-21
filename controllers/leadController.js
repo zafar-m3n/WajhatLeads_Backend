@@ -6,7 +6,9 @@ const { resSuccess, resError } = require("../utils/responseUtil");
 const { normalizeEmail, normalizePhone, assignLeads, syncSales } = require("../utils/leadUtil");
 const { getVisibleUserIds, canAccessLead, findAssignableUsers } = require("../utils/accessUtil");
 const { dayStart, dayEnd } = require("../utils/dateUtil");
+const { parsePaging } = require("../utils/pagingUtil");
 
+const SORT_FIELDS = ["first_name", "last_name", "email", "company", "created_at", "updated_at", "assigned_at"];
 const DUPLICATE_LEAD_MESSAGE = "Lead with same email or phone already exists";
 
 const findDuplicateLead = async ({ email, phone, ignoreId = null }) => {
@@ -84,8 +86,6 @@ const getLeads = async (req, res) => {
       orderBy,
       orderDir,
       search,
-      page = 1,
-      limit = 10,
       assigned_from,
       assigned_to,
     } = req.query;
@@ -145,15 +145,11 @@ const getLeads = async (req, res) => {
           .filter(Boolean)
       : [];
 
-    let order = [["id", "ASC"]];
-    if (orderBy) {
-      const dir = (orderDir || "ASC").toUpperCase() === "DESC" ? "DESC" : "ASC";
-      order = [[orderBy, dir]];
-    }
+    // The id comes last, so leads with equal values keep their place between pages.
+    const order = [["id", "ASC"]];
+    if (SORT_FIELDS.includes(orderBy)) order.unshift([orderBy, orderDir === "DESC" ? "DESC" : "ASC"]);
 
-    const pageNum = parseInt(page, 10);
-    const pageLimit = parseInt(limit, 10);
-    const offset = (pageNum - 1) * pageLimit;
+    const { page, limit, offset } = parsePaging(req.query);
 
     // The filter can only narrow what the user may see, never widen it.
     const visibleUserIds = await getVisibleUserIds(req.user);
@@ -181,7 +177,7 @@ const getLeads = async (req, res) => {
       distinct: true,
       col: "id",
       order,
-      limit: pageLimit,
+      limit,
       offset,
     });
 
@@ -189,9 +185,9 @@ const getLeads = async (req, res) => {
       leads,
       pagination: {
         total: count,
-        page: pageNum,
-        limit: pageLimit,
-        totalPages: Math.ceil(count / pageLimit),
+        page,
+        limit,
+        totalPages: Math.ceil(count / limit),
       },
     });
   } catch (err) {

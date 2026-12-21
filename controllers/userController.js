@@ -2,6 +2,7 @@ const bcrypt = require("bcrypt");
 const validator = require("validator");
 const { User, Role } = require("../models");
 const { resSuccess, resError } = require("../utils/responseUtil");
+const { parsePaging } = require("../utils/pagingUtil");
 const { sanitizeUser, normalizeEmail, passwordError } = require("../utils/userUtil");
 
 const BCRYPT_ROUNDS = parseInt(process.env.NODE_LEADHIVE_BCRYPT_SALT_ROUNDS || "10", 10);
@@ -48,15 +49,7 @@ const createUser = async (req, res) => {
 
 const getUsers = async (req, res) => {
   try {
-    let { page = 1, limit = 10 } = req.query;
-
-    page = parseInt(page, 10);
-    limit = parseInt(limit, 10);
-
-    if (isNaN(page) || page < 1) page = 1;
-    if (isNaN(limit) || limit < 1) limit = 10;
-
-    const offset = (page - 1) * limit;
+    const { page, limit, offset } = parsePaging(req.query);
 
     const { rows, count } = await User.findAndCountAll({
       where: { is_active: true },
