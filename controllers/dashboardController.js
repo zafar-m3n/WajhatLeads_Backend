@@ -3,12 +3,10 @@ const {
   LeadStatus,
   LeadSource,
   LeadAssignment,
-  Team,
-  TeamMember, // through table for team membership
-  TeamManager, // ⬅ added for multi-manager lookup
 } = require("../models");
 const { Op, fn, col, literal } = require("sequelize");
 const { resSuccess, resError } = require("../utils/responseUtil");
+const { getVisibleUserIds } = require("../utils/accessUtil");
 
 // ==============================
 // Shared helpers
@@ -155,30 +153,6 @@ const buildSummary = async ({
   };
 };
 
-/** Resolve manager's assignee scope: self + all users in teams they manage (via TeamManager) */
-const resolveManagerAssignees = async (managerId) => {
-  // Teams managed by this user
-  const tmRows = await TeamManager.findAll({
-    where: { manager_id: managerId },
-    attributes: ["team_id"],
-    raw: true,
-  });
-  const teamIds = tmRows.map((r) => r.team_id);
-  if (teamIds.length === 0) return [managerId];
-
-  // Members of those teams
-  const memberRows = await TeamMember.findAll({
-    where: { team_id: { [Op.in]: teamIds } },
-    attributes: ["user_id"],
-    raw: true,
-  });
-
-  const memberIds = memberRows.map((r) => r.user_id);
-
-  // De-dupe and include the manager themselves
-  return Array.from(new Set([managerId, ...memberIds]));
-};
-
 // ==============================
 // Role-specific summaries
 // ==============================
@@ -213,7 +187,7 @@ const getManagerSummary = async (req, res) => {
     const manager_id = req.user.id;
 
     // Resolve manager scope (self + team members)
-    const assignee_ids = await resolveManagerAssignees(manager_id);
+    const assignee_ids = await getVisibleUserIds(req.user);
 
     // Subquery: lead_ids whose LATEST assignment belongs to assignee_ids
     const inScopeLeadIds = (() => {
@@ -505,6 +479,7 @@ const getMyAssignments = async (req, res) => {
       include: [
         {
           model: Lead,
+          where: { assignee_id: id }, // not leads that have since moved to someone else
           include: [
             { model: LeadStatus, attributes: ["id", "value", "label"] },
             { model: LeadSource, attributes: ["id", "value", "label"] },

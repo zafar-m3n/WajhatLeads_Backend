@@ -1,9 +1,10 @@
 const { Op, UniqueConstraintError } = require("sequelize");
 const validator = require("validator");
-const { Lead, LeadStatus, LeadSource, User, LeadAssignment, LeadNote } = require("../models");
+const { Lead, LeadStatus, LeadSource, User, LeadNote } = require("../models");
 const { sequelize } = require("../config/database");
 const { resSuccess, resError } = require("../utils/responseUtil");
 const { normalizeEmail, normalizePhone, assignLeads } = require("../utils/leadUtil");
+const { getVisibleUserIds, canAccessLead, findAssignableUsers } = require("../utils/accessUtil");
 
 const DUPLICATE_LEAD_MESSAGE = "Lead with same email or phone already exists";
 
@@ -74,7 +75,6 @@ const createLead = async (req, res) => {
 
 const getLeads = async (req, res) => {
   try {
-    const { role, id: userId } = req.user;
     const {
       status_ids,
       source_ids,
@@ -167,11 +167,12 @@ const getLeads = async (req, res) => {
     const pageLimit = parseInt(limit, 10);
     const offset = (pageNum - 1) * pageLimit;
 
-    if (role === "sales_rep") {
-      where.assignee_id = userId;
-    } else if (parsedAssigneeIds.length > 0) {
-      where.assignee_id = { [Op.in]: parsedAssigneeIds };
-    }
+    // The filter can only narrow what the user may see, never widen it.
+    const visibleUserIds = await getVisibleUserIds(req.user);
+    const assigneeLimits = [visibleUserIds, parsedAssigneeIds.length > 0 && parsedAssigneeIds]
+      .filter(Boolean)
+      .map((ids) => ({ [Op.in]: ids }));
+    if (assigneeLimits.length > 0) where.assignee_id = { [Op.and]: assigneeLimits };
 
     if (assignedFrom || assignedTo) {
       where.assigned_at = {
@@ -233,7 +234,7 @@ const getLeadById = async (req, res) => {
       ],
     });
 
-    if (!lead) return resError(res, "Lead not found", 404);
+    if (!lead || !(await canAccessLead(req.user, lead))) return resError(res, "Lead not found", 404);
     return resSuccess(res, lead);
   } catch (err) {
     console.error("GetLeadById Error:", err);
@@ -246,11 +247,7 @@ const updateLead = async (req, res) => {
     const { id } = req.params;
 
     const lead = await Lead.findByPk(id);
-    if (!lead) return resError(res, "Lead not found", 404);
-
-    if (req.user.role === "sales_rep" && lead.assignee_id !== req.user.id) {
-      return resError(res, "Sales rep can only update leads assigned to them", 403);
-    }
+    if (!lead || !(await canAccessLead(req.user, lead))) return resError(res, "Lead not found", 404);
 
     const { first_name, last_name, company, country, status_id, source_id, notes, note_datetime } = req.body;
     const email = req.body.email === undefined ? undefined : normalizeEmail(req.body.email);
@@ -316,7 +313,7 @@ const deleteLead = async (req, res) => {
     const { id } = req.params;
 
     const lead = await Lead.findByPk(id);
-    if (!lead) return resError(res, "Lead not found", 404);
+    if (!lead || !(await canAccessLead(req.user, lead))) return resError(res, "Lead not found", 404);
 
     await lead.destroy();
     return resSuccess(res, { message: "Lead deleted successfully" });
@@ -332,10 +329,10 @@ const assignLead = async (req, res) => {
     const { assignee_id } = req.body;
 
     const lead = await Lead.findByPk(id);
-    if (!lead) return resError(res, "Lead not found", 404);
+    if (!lead || !(await canAccessLead(req.user, lead))) return resError(res, "Lead not found", 404);
 
-    const user = await User.findByPk(assignee_id);
-    if (!user) return resError(res, "Assignee not found", 404);
+    const user = (await findAssignableUsers(req.user)).find((u) => u.id === Number(assignee_id));
+    if (!user) return resError(res, "This person is deactivated or outside your team", 403);
 
     const [assignment] = await sequelize.transaction((t) =>
       assignLeads({ leadIds: [lead.id], assigneeId: user.id, assignedBy: req.user.id, transaction: t }),
@@ -344,29 +341,6 @@ const assignLead = async (req, res) => {
     return resSuccess(res, assignment, 201);
   } catch (err) {
     console.error("AssignLead Error:", err);
-    return resError(res, "Internal server error", 500);
-  }
-};
-
-const getLeadAssignments = async (req, res) => {
-  try {
-    const { id } = req.params;
-
-    const lead = await Lead.findByPk(id);
-    if (!lead) return resError(res, "Lead not found", 404);
-
-    const assignments = await LeadAssignment.findAll({
-      where: { lead_id: id },
-      include: [
-        { model: User, as: "assignee", attributes: ["id", "full_name", "email"] },
-        { model: User, as: "assigner", attributes: ["id", "full_name", "email"] },
-      ],
-      order: [["assigned_at", "DESC"]],
-    });
-
-    return resSuccess(res, assignments);
-  } catch (err) {
-    console.error("GetLeadAssignments Error:", err);
     return resError(res, "Internal server error", 500);
   }
 };
@@ -382,8 +356,14 @@ const updateLeadNote = async (req, res) => {
       return resError(res, "Note body is required", 400);
     }
 
+    const lead = await Lead.findByPk(leadId, { transaction: t });
+    if (!lead || !(await canAccessLead(req.user, lead, t))) {
+      await t.rollback();
+      return resError(res, "Lead not found", 404);
+    }
+
     const note = await LeadNote.findOne({
-      where: { id: noteId, lead_id: leadId },
+      where: { id: noteId, lead_id: lead.id },
       transaction: t,
     });
 
@@ -392,13 +372,15 @@ const updateLeadNote = async (req, res) => {
       return resError(res, "Note not found", 404);
     }
 
+    if (req.user.role === "sales_rep" && note.author_id !== req.user.id) {
+      await t.rollback();
+      return resError(res, "You can only edit your own notes", 403);
+    }
+
     note.body = body.trim();
     await note.save({ transaction: t });
 
-    const lead = await Lead.findByPk(leadId, { transaction: t });
-    if (lead) {
-      await lead.update({ updated_at: new Date() }, { transaction: t });
-    }
+    await lead.update({ updated_at: new Date() }, { transaction: t });
 
     await t.commit();
     return resSuccess(res, note);
@@ -414,14 +396,12 @@ const updateLeadNote = async (req, res) => {
 const deleteLeadNote = async (req, res) => {
   try {
     const { leadId, noteId } = req.params;
-    const { role } = req.user;
 
-    if (role !== "admin" && role !== "manager") {
-      return resError(res, "You are not authorized to delete notes.", 403);
-    }
+    const lead = await Lead.findByPk(leadId);
+    if (!lead || !(await canAccessLead(req.user, lead))) return resError(res, "Lead not found", 404);
 
     const note = await LeadNote.findOne({
-      where: { id: noteId, lead_id: leadId },
+      where: { id: noteId, lead_id: lead.id },
     });
 
     if (!note) {
@@ -443,7 +423,6 @@ module.exports = {
   updateLead,
   deleteLead,
   assignLead,
-  getLeadAssignments,
   updateLeadNote,
   deleteLeadNote,
 };

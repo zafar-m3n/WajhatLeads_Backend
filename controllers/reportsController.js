@@ -7,10 +7,9 @@ const {
   LeadAssignment,
   User,
   Role,
-  TeamMember,
-  TeamManager,
 } = require("../models");
 const { resSuccess, resError } = require("../utils/responseUtil");
+const { getVisibleUserIds } = require("../utils/accessUtil");
 
 // Subquery: latest assignment row id per lead
 const LATEST_ASSIGNMENT_IDS = literal(`(SELECT MAX(id) FROM lead_assignments GROUP BY lead_id)`);
@@ -189,34 +188,6 @@ function parseReportPeriod(req) {
   throw new Error("report_type must be one of: monthly, daily, custom_range");
 }
 
-/**
- * For a manager, resolve the "team scope":
- *  - self (manager)
- *  - all members of teams they manage
- *
- * Returns array of user_ids (unique).
- */
-const resolveManagerAssignees = async (managerId) => {
-  const tmRows = await TeamManager.findAll({
-    where: { manager_id: managerId },
-    attributes: ["team_id"],
-    raw: true,
-  });
-
-  const teamIds = tmRows.map((row) => row.team_id);
-  if (!teamIds.length) return [managerId];
-
-  const memberRows = await TeamMember.findAll({
-    where: { team_id: { [Op.in]: teamIds } },
-    attributes: ["user_id"],
-    raw: true,
-  });
-
-  const memberIds = memberRows.map((row) => row.user_id);
-
-  return Array.from(new Set([managerId, ...memberIds]));
-};
-
 const resolveScope = async ({ userId, role }) => {
   if (role === "admin") {
     return {
@@ -226,7 +197,7 @@ const resolveScope = async ({ userId, role }) => {
   }
 
   if (role === "manager") {
-    const scopedUserIds = await resolveManagerAssignees(userId);
+    const scopedUserIds = await getVisibleUserIds({ id: userId, role });
 
     return {
       scopeType: "team",

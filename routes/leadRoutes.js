@@ -9,7 +9,6 @@ const {
   updateLead,
   deleteLead,
   assignLead,
-  getLeadAssignments,
   updateLeadNote,
   deleteLeadNote,
 } = require("../controllers/leadController");
@@ -27,7 +26,6 @@ router.use(authMiddleware);
  */
 router.get("/", roleMiddleware(["admin", "manager", "sales_rep"]), getLeads);
 router.get("/:id", roleMiddleware(["admin", "manager", "sales_rep"]), getLeadById);
-router.get("/:id/assignments", roleMiddleware(["admin", "manager", "sales_rep"]), getLeadAssignments);
 router.put("/:leadId/notes/:noteId", roleMiddleware(["admin", "manager", "sales_rep"]), updateLeadNote);
 
 /**
@@ -39,6 +37,6 @@ router.post("/", roleMiddleware(["admin", "manager"]), createLead);
 router.put("/:id", roleMiddleware(["admin", "manager", "sales_rep"]), updateLead);
 router.delete("/:id", roleMiddleware(["admin", "manager"]), deleteLead);
 router.post("/:id/assign", roleMiddleware(["admin", "manager"]), assignLead);
-router.delete("/:leadId/notes/:noteId", roleMiddleware(["admin", "manager", "sales_rep"]), deleteLeadNote);
+router.delete("/:leadId/notes/:noteId", roleMiddleware(["admin", "manager"]), deleteLeadNote);
 
 module.exports = router;
