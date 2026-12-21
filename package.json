@@ -6,7 +6,11 @@
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "start": "node index.js",
-    "dev": "nodemon index.js"
+    "dev": "nodemon index.js",
+    "db:migrate": "sequelize-cli db:migrate",
+    "db:status": "sequelize-cli db:migrate:status",
+    "db:undo": "sequelize-cli db:migrate:undo",
+    "create-admin": "node scripts/createAdmin.js"
   },
   "keywords": [],
   "author": "Zafarullah Naushad | zafar.m3n",
@@ -23,6 +27,7 @@
     "mysql2": "^3.14.2",
     "puppeteer": "^24.15.0",
     "sequelize": "^6.37.7",
+    "sequelize-cli": "^6.6.5",
     "zod": "^4.0.17"
   },
   "devDependencies": {
