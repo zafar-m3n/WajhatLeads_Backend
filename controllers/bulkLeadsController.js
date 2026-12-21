@@ -1,4 +1,4 @@
-const { Op, literal } = require("sequelize");
+const { Op } = require("sequelize");
 const {
   Lead,
   LeadAssignment,
@@ -12,9 +12,7 @@ const {
 } = require("../models");
 const { sequelize } = require("../config/database");
 const { resSuccess, resError } = require("../utils/responseUtil");
-
-// Subquery: latest assignment row id per lead (re-using style in your leadController)
-const LATEST_ASSIGNMENT_IDS = literal(`(SELECT MAX(id) FROM lead_assignments GROUP BY lead_id)`);
+const { assignLeads } = require("../utils/leadUtil");
 
 // --- Helpers ---------------------------------------------------------------
 
@@ -50,25 +48,6 @@ async function isRepUnderManager(managerId, repId) {
   return !!membership;
 }
 
-// Fetch latest assignment for a batch of leads in one call
-async function getLatestAssignmentsMap(leadIds) {
-  if (!leadIds.length) return new Map();
-
-  const latestRows = await LeadAssignment.findAll({
-    where: {
-      id: { [Op.in]: LATEST_ASSIGNMENT_IDS },
-      lead_id: { [Op.in]: leadIds },
-    },
-    attributes: ["id", "lead_id", "assignee_id"],
-  });
-
-  const map = new Map();
-  for (const row of latestRows) {
-    map.set(row.lead_id, row.assignee_id);
-  }
-  return map;
-}
-
 // --- Controllers -----------------------------------------------------------
 
 /**
@@ -78,7 +57,7 @@ async function getLatestAssignmentsMap(leadIds) {
  *  - admin  -> assignee can be any user
  *  - manager-> assignee must be sales_rep AND within manager's teams
  * Effect:
- *  - append rows to lead_assignments (no DB schema change)
+ *  - set the assignee on each lead and add a row to lead_assignments
  *  - if overwrite=false, skip leads whose latest assignee is someone else
  */
 const bulkAssign = async (req, res) => {
@@ -117,22 +96,15 @@ const bulkAssign = async (req, res) => {
     // Validate that requested leads exist
     const leads = await Lead.findAll({
       where: { id: { [Op.in]: lead_ids } },
-      attributes: ["id"],
+      attributes: ["id", "assignee_id"],
     });
     const foundIds = new Set(leads.map((l) => l.id));
     const missing = lead_ids.filter((id) => !foundIds.has(id));
 
-    // Latest assignees for found leads
-    const latestMap = await getLatestAssignmentsMap([...foundIds]);
-
-    // Build worklist (which leads will actually receive a new assignment row)
-    const toCreate = [];
-    const idsToAffect = []; // IDs that will get the new assignment (and thus optional status update)
+    const idsToAssign = [];
     const skipped = []; // { id, reason }
 
-    for (const id of foundIds) {
-      const current = latestMap.get(id) ?? null;
-
+    for (const { id, assignee_id: current } of leads) {
       // If overwrite=false and a different assignee exists, skip
       if (!overwrite && current && current !== assignee_id) {
         skipped.push({ id, reason: "already_assigned" });
@@ -144,32 +116,25 @@ const bulkAssign = async (req, res) => {
         continue;
       }
 
-      toCreate.push({
-        lead_id: id,
-        assignee_id,
-        assigned_by: actorId,
-      });
-      idsToAffect.push(id);
+      idsToAssign.push(id);
     }
 
-    let created = 0;
     let statusUpdated = 0;
 
-    if (toCreate.length) {
+    if (idsToAssign.length) {
       await sequelize.transaction(async (t) => {
-        // 1) Insert assignment history rows (chunked)
-        const CHUNK = 1000;
-        for (let i = 0; i < toCreate.length; i += CHUNK) {
-          const slice = toCreate.slice(i, i + CHUNK);
-          await LeadAssignment.bulkCreate(slice, { transaction: t });
-          created += slice.length;
-        }
+        await assignLeads({
+          leadIds: idsToAssign,
+          assigneeId: assignee_id,
+          assignedBy: actorId,
+          transaction: t,
+        });
 
-        // 2) Optional: update status for exactly those leads we just assigned
+        // Optional: update status for exactly those leads we just assigned
         if (status_id !== undefined && status_id !== null) {
           const [count] = await Lead.update(
             { status_id, updated_by: actorId },
-            { where: { id: { [Op.in]: idsToAffect } }, transaction: t }
+            { where: { id: { [Op.in]: idsToAssign } }, transaction: t }
           );
           statusUpdated = count;
         }
@@ -178,7 +143,7 @@ const bulkAssign = async (req, res) => {
 
     return resSuccess(res, {
       total_requested: lead_ids.length,
-      updated: created,
+      updated: idsToAssign.length,
       status_updated: statusUpdated, // how many had status changed
       skipped,
       missing,

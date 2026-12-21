@@ -59,7 +59,9 @@ Lead.belongsTo(User, { foreignKey: "created_by", as: "creator" });
 User.hasMany(Lead, { foreignKey: "updated_by", as: "updatedLeads" });
 Lead.belongsTo(User, { foreignKey: "updated_by", as: "updater" });
 
-// --- Lead Assignments ---
+// --- Lead Assignments (the lead holds the current one, lead_assignments the history) ---
+Lead.belongsTo(User, { foreignKey: "assignee_id", as: "assignee" });
+
 Lead.hasMany(LeadAssignment, { foreignKey: "lead_id" });
 LeadAssignment.belongsTo(Lead, { foreignKey: "lead_id" });
 

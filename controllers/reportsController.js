@@ -561,7 +561,7 @@ const buildAgentPerformance = async ({
         attributes: [],
       },
     ],
-    group: ["assignee_id", "Lead.status_id"],
+    group: ["LeadAssignment.assignee_id", "Lead.status_id"],
     raw: true,
   });
 
@@ -599,7 +599,7 @@ const buildAgentPerformance = async ({
         attributes: [],
       },
     ],
-    group: ["assignee_id", "Lead.source_id"],
+    group: ["LeadAssignment.assignee_id", "Lead.source_id"],
     raw: true,
   });
 

@@ -24,11 +24,13 @@ const Lead = sequelize.define(
     email: {
       type: DataTypes.STRING(160),
       allowNull: true,
+      unique: true,
       validate: { isEmail: true },
     },
     phone: {
       type: DataTypes.STRING(40),
       allowNull: true,
+      unique: true,
     },
     country: {
       type: DataTypes.STRING(80),
@@ -53,6 +55,15 @@ const Lead = sequelize.define(
       type: DataTypes.INTEGER,
       allowNull: true,
       references: { model: "users", key: "id" },
+    },
+    assignee_id: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+      references: { model: "users", key: "id" },
+    },
+    assigned_at: {
+      type: DataTypes.DATE,
+      allowNull: true,
     },
     created_at: {
       type: DataTypes.DATE,

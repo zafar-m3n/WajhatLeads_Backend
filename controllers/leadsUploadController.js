@@ -1,6 +1,8 @@
-const { Op, fn, col, where } = require("sequelize");
+const { Op, UniqueConstraintError } = require("sequelize");
 const validator = require("validator");
-const { Lead, LeadStatus, LeadSource, LeadAssignment, LeadNote } = require("../models");
+const { Lead, LeadStatus, LeadSource, LeadNote } = require("../models");
+const { resError } = require("../utils/responseUtil");
+const { normalizeEmail, normalizePhone, assignLeads } = require("../utils/leadUtil");
 
 const BATCH_SIZE = 300;
 
@@ -20,8 +22,6 @@ const toSnakeValue = (label) => {
     .replace(/^_+|_+$/g, "")
     .slice(0, 40);
 };
-
-const normalizePhoneDigits = (p) => (p ? String(p) : "").replace(/\D+/g, "").slice(0, 32);
 
 const chunkArray = (arr, size) => {
   const chunks = [];
@@ -130,17 +130,15 @@ const importLeads = async (req, res) => {
       const source = sanitizeStr(r.source);
       const noteBody = sanitizeStr(r.notes);
 
-      let email = sanitizeStr(r.email).toLowerCase();
-      if (email === "") email = null;
-
+      const email = normalizeEmail(sanitizeStr(r.email));
       const phoneRaw = sanitizeStr(r.phone) || null;
-      const phoneNorm = phoneRaw ? normalizePhoneDigits(phoneRaw) : null;
+      const phone = normalizePhone(phoneRaw);
 
       const isEmptyRow =
         !firstName && !lastName && !company && !email && !phoneRaw && !country && !status && !source && !noteBody;
 
       const hasName = !!firstName || !!lastName;
-      const hasContactMethod = !!email || !!phoneNorm;
+      const hasContactMethod = !!email || !!phone;
 
       if (isEmptyRow) {
         notes.push({ index: idx, note: "empty_row" });
@@ -169,12 +167,12 @@ const importLeads = async (req, res) => {
 
       if (email) seenEmails.add(email);
 
-      if (phoneNorm && seenPhones.has(phoneNorm)) {
+      if (phone && seenPhones.has(phone)) {
         notes.push({ index: idx, phone: phoneRaw, note: "duplicate_phone_in_file" });
         return;
       }
 
-      if (phoneNorm) seenPhones.add(phoneNorm);
+      if (phone) seenPhones.add(phone);
 
       let st = null;
       const rStatus = status.toLowerCase();
@@ -199,8 +197,7 @@ const importLeads = async (req, res) => {
         last_name: lastName || null,
         company: company || null,
         email,
-        phone: phoneRaw,
-        _phoneNorm: phoneNorm,
+        phone,
         country: country || null,
         status_id: st ? st.id : null,
         source_id: src ? src.id : null,
@@ -226,7 +223,7 @@ const importLeads = async (req, res) => {
 
       try {
         const emails = batch.map((p) => p.email).filter(Boolean);
-        const phoneNorms = Array.from(new Set(batch.map((p) => p._phoneNorm).filter(Boolean)));
+        const phones = batch.map((p) => p.phone).filter(Boolean);
 
         const whereClauses = [];
 
@@ -234,9 +231,8 @@ const importLeads = async (req, res) => {
           whereClauses.push({ email: { [Op.in]: emails } });
         }
 
-        if (phoneNorms.length) {
-          const normalizedDbPhone = fn("REGEXP_REPLACE", col("phone"), "[^0-9]", "");
-          whereClauses.push(where(normalizedDbPhone, { [Op.in]: phoneNorms }));
+        if (phones.length) {
+          whereClauses.push({ phone: { [Op.in]: phones } });
         }
 
         const existing = whereClauses.length
@@ -247,14 +243,8 @@ const importLeads = async (req, res) => {
             })
           : [];
 
-        const existingEmails = new Set(
-          existing
-            .map((e) => e.email)
-            .filter(Boolean)
-            .map((e) => String(e).toLowerCase()),
-        );
-
-        const existingPhoneNorms = new Set(existing.map((e) => normalizePhoneDigits(e.phone)).filter(Boolean));
+        const existingEmails = new Set(existing.map((e) => e.email).filter(Boolean));
+        const existingPhones = new Set(existing.map((e) => e.phone).filter(Boolean));
 
         const toInsert = [];
 
@@ -264,7 +254,7 @@ const importLeads = async (req, res) => {
             continue;
           }
 
-          if (p._phoneNorm && existingPhoneNorms.has(p._phoneNorm)) {
+          if (p.phone && existingPhones.has(p.phone)) {
             notes.push({ index: p._rowIndex, phone: p.phone, note: "duplicate_phone_in_db" });
             continue;
           }
@@ -278,18 +268,17 @@ const importLeads = async (req, res) => {
         }
 
         const batchCreatedLeads = await Lead.bulkCreate(
-          toInsert.map(({ _rowIndex, _phoneNorm, _noteBody, ...rest }) => rest),
+          toInsert.map(({ _rowIndex, _noteBody, ...rest }) => rest),
           { validate: true, returning: true, transaction: batchTransaction },
         );
 
         if (req.user?.id && batchCreatedLeads.length) {
-          const assignments = batchCreatedLeads.map((l) => ({
-            lead_id: l.id,
-            assignee_id: req.user.id,
-            assigned_by: req.user.id,
-          }));
-
-          await LeadAssignment.bulkCreate(assignments, { transaction: batchTransaction });
+          await assignLeads({
+            leadIds: batchCreatedLeads.map((l) => l.id),
+            assigneeId: req.user.id,
+            assignedBy: req.user.id,
+            transaction: batchTransaction,
+          });
         }
 
         const notesPayload = [];
@@ -314,7 +303,8 @@ const importLeads = async (req, res) => {
 
         createdLeads.push(...batchCreatedLeads);
       } catch (err) {
-        await batchTransaction.rollback();
+        // The database has already cancelled it when two imports block each other.
+        if (!batchTransaction.finished) await batchTransaction.rollback();
         throw err;
       }
     }
@@ -339,6 +329,13 @@ const importLeads = async (req, res) => {
       data: createdLeads,
     });
   } catch (err) {
+    if (err instanceof UniqueConstraintError || err.original?.code === "ER_LOCK_DEADLOCK") {
+      return resError(
+        res,
+        "Some of these leads were added by someone else during the import. Import the file again to add the rest.",
+        409,
+      );
+    }
     console.error("Import Error:", err);
     return res.status(500).json({ success: false, error: "Error importing leads." });
   }

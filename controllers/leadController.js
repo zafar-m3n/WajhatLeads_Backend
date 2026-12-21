@@ -1,130 +1,73 @@
-const { Op, literal } = require("sequelize");
+const { Op, UniqueConstraintError } = require("sequelize");
+const validator = require("validator");
 const { Lead, LeadStatus, LeadSource, User, LeadAssignment, LeadNote } = require("../models");
 const { sequelize } = require("../config/database");
 const { resSuccess, resError } = require("../utils/responseUtil");
+const { normalizeEmail, normalizePhone, assignLeads } = require("../utils/leadUtil");
 
-const LATEST_ASSIGNMENT_IDS = literal(`(SELECT MAX(id) FROM lead_assignments GROUP BY lead_id)`);
+const DUPLICATE_LEAD_MESSAGE = "Lead with same email or phone already exists";
 
-const normalizePhoneDigits = (p) => (p ? String(p) : "").replace(/\D+/g, "").slice(0, 32);
+const findDuplicateLead = async ({ email, phone, ignoreId = null }) => {
+  const matches = [];
+  if (email) matches.push({ email });
+  if (phone) matches.push({ phone });
+  if (matches.length === 0) return null;
 
-const buildLatestAssignmentInclude = (
-  assigneeIds = [],
-  assignedFrom = null,
-  assignedTo = null,
-  forceRequired = false,
-) => {
-  const where = { id: { [Op.in]: LATEST_ASSIGNMENT_IDS } };
-
-  if (Array.isArray(assigneeIds) && assigneeIds.length > 0) {
-    where.assignee_id = { [Op.in]: assigneeIds.map(Number).filter(Boolean) };
-  }
-
-  if (assignedFrom || assignedTo) {
-    where.assigned_at = {};
-    if (assignedFrom) where.assigned_at[Op.gte] = assignedFrom;
-    if (assignedTo) where.assigned_at[Op.lte] = assignedTo;
-  }
-
-  return {
-    model: LeadAssignment,
-    as: "LeadAssignments",
-    required: forceRequired || (Array.isArray(assigneeIds) && assigneeIds.length > 0) || !!(assignedFrom || assignedTo),
-    where,
-    include: [
-      {
-        model: User,
-        as: "assignee",
-        attributes: ["id", "full_name", "email", "role_id"],
-      },
-    ],
-  };
+  return Lead.findOne({
+    where: { [Op.or]: matches, ...(ignoreId && { id: { [Op.ne]: ignoreId } }) },
+    attributes: ["id"],
+  });
 };
 
 const createLead = async (req, res) => {
-  const t = await sequelize.transaction();
   try {
-    const { first_name, last_name, company, email, phone, country, status_id, source_id, notes } = req.body;
+    const { first_name, last_name, company, country, status_id, source_id, notes } = req.body;
+    const email = normalizeEmail(req.body.email);
+    const phone = normalizePhone(req.body.phone);
 
-    if (!status_id) {
-      await t.rollback();
-      return resError(res, "status_id is required", 400);
-    }
+    if (!status_id) return resError(res, "status_id is required", 400);
+    if (email && !validator.isEmail(email)) return resError(res, "Invalid email format", 400);
+    if (await findDuplicateLead({ email, phone })) return resError(res, DUPLICATE_LEAD_MESSAGE, 409);
 
-    const emailNormalized = email && String(email).trim() !== "" ? String(email).trim().toLowerCase() : null;
-    const phoneNorm = phone && String(phone).trim() !== "" ? normalizePhoneDigits(String(phone).trim()) : null;
-
-    const whereClauses = [];
-
-    if (emailNormalized) {
-      whereClauses.push({ email: emailNormalized });
-    }
-
-    if (phoneNorm) {
-      const normalizedDbPhone = sequelize.fn("REGEXP_REPLACE", sequelize.col("phone"), "[^0-9]", "");
-
-      whereClauses.push(sequelize.where(normalizedDbPhone, phoneNorm));
-    }
-
-    let existingLead = null;
-
-    if (whereClauses.length > 0) {
-      existingLead = await Lead.findOne({
-        where: {
-          [Op.or]: whereClauses,
-        },
-        transaction: t,
-      });
-    }
-
-    if (existingLead) {
-      await t.rollback();
-      return resError(res, "Lead with same email or phone already exists", 409);
-    }
-
-    const lead = await Lead.create(
-      {
-        first_name,
-        last_name,
-        company,
-        email: emailNormalized,
-        phone: phoneNorm,
-        country,
-        status_id,
-        source_id,
-        created_by: req.user.id,
-      },
-      { transaction: t },
-    );
-
-    await LeadAssignment.create(
-      {
-        lead_id: lead.id,
-        assignee_id: req.user.id,
-        assigned_by: req.user.id,
-      },
-      { transaction: t },
-    );
-
-    if (typeof notes === "string" && notes.trim().length > 0) {
-      const note = await LeadNote.create(
+    const lead = await sequelize.transaction(async (t) => {
+      const created = await Lead.create(
         {
-          lead_id: lead.id,
-          author_id: req.user.id,
-          body: notes.trim(),
+          first_name,
+          last_name,
+          company,
+          email,
+          phone,
+          country,
+          status_id,
+          source_id,
+          created_by: req.user.id,
         },
         { transaction: t },
       );
 
-      await lead.update({ updated_at: note.created_at }, { transaction: t });
-    }
+      await assignLeads({
+        leadIds: [created.id],
+        assigneeId: req.user.id,
+        assignedBy: req.user.id,
+        transaction: t,
+      });
 
-    await t.commit();
+      if (typeof notes === "string" && notes.trim().length > 0) {
+        const note = await LeadNote.create(
+          { lead_id: created.id, author_id: req.user.id, body: notes.trim() },
+          { transaction: t },
+        );
+
+        await created.update({ updated_at: note.created_at }, { transaction: t });
+      }
+
+      return created.reload({ transaction: t });
+    });
+
     return resSuccess(res, lead, 201);
   } catch (err) {
+    if (err instanceof UniqueConstraintError) return resError(res, DUPLICATE_LEAD_MESSAGE, 409);
     console.error("CreateLead Error:", err);
-    try {
-      await t.rollback();
-    } catch (_) {}
     return resError(res, "Internal server error", 500);
   }
 };
@@ -174,16 +117,15 @@ const getLeads = async (req, res) => {
     }
 
     if (search) {
-      const digitsOnly = String(search).replace(/\D+/g, "");
       const orClauses = [
         { first_name: { [Op.like]: `%${search}%` } },
         { last_name: { [Op.like]: `%${search}%` } },
         { email: { [Op.like]: `%${search}%` } },
-        { phone: { [Op.like]: `%${search}%` } },
       ];
 
-      if (digitsOnly.length >= 3 && digitsOnly.length <= 5) {
-        orClauses.push({ phone: { [Op.like]: `%${digitsOnly}` } });
+      // Phones are stored as digits, so "+971 50 123" must be searched as "97150123".
+      if (/^[\d\s()+.-]*\d[\d\s()+.-]*$/.test(search)) {
+        orClauses.push({ phone: { [Op.like]: `%${String(search).replace(/\D+/g, "")}%` } });
       }
 
       where[Op.or] = orClauses;
@@ -218,29 +160,25 @@ const getLeads = async (req, res) => {
     let order = [["id", "ASC"]];
     if (orderBy) {
       const dir = (orderDir || "ASC").toUpperCase() === "DESC" ? "DESC" : "ASC";
-
-      if (orderBy === "assigned_at") {
-        order = [[{ model: LeadAssignment, as: "LeadAssignments" }, "assigned_at", dir]];
-      } else {
-        order = [[orderBy, dir]];
-      }
+      order = [[orderBy, dir]];
     }
 
     const pageNum = parseInt(page, 10);
     const pageLimit = parseInt(limit, 10);
     const offset = (pageNum - 1) * pageLimit;
 
-    const needDateFilter = !!(assignedFrom || assignedTo);
+    if (role === "sales_rep") {
+      where.assignee_id = userId;
+    } else if (parsedAssigneeIds.length > 0) {
+      where.assignee_id = { [Op.in]: parsedAssigneeIds };
+    }
 
-    const latestInclude =
-      role === "sales_rep"
-        ? buildLatestAssignmentInclude([userId], assignedFrom, assignedTo, true)
-        : buildLatestAssignmentInclude(
-            parsedAssigneeIds,
-            assignedFrom,
-            assignedTo,
-            needDateFilter || parsedAssigneeIds.length > 0,
-          );
+    if (assignedFrom || assignedTo) {
+      where.assigned_at = {
+        ...(assignedFrom && { [Op.gte]: assignedFrom }),
+        ...(assignedTo && { [Op.lte]: assignedTo }),
+      };
+    }
 
     const { count, rows: leads } = await Lead.findAndCountAll({
       where,
@@ -249,7 +187,7 @@ const getLeads = async (req, res) => {
         { model: LeadSource, attributes: ["id", "value", "label"] },
         { model: User, as: "creator", attributes: ["id", "full_name", "email"] },
         { model: User, as: "updater", attributes: ["id", "full_name", "email"] },
-        latestInclude,
+        { model: User, as: "assignee", attributes: ["id", "full_name", "email", "role_id"] },
       ],
       distinct: true,
       col: "id",
@@ -283,13 +221,7 @@ const getLeadById = async (req, res) => {
         { model: LeadSource, attributes: ["id", "value", "label"] },
         { model: User, as: "creator", attributes: ["id", "full_name", "email"] },
         { model: User, as: "updater", attributes: ["id", "full_name", "email"] },
-        {
-          model: LeadAssignment,
-          as: "LeadAssignments",
-          required: false,
-          where: { id: { [Op.in]: LATEST_ASSIGNMENT_IDS } },
-          include: [{ model: User, as: "assignee", attributes: ["id", "full_name", "email"] }],
-        },
+        { model: User, as: "assignee", attributes: ["id", "full_name", "email"] },
         {
           model: LeadNote,
           as: "notes",
@@ -310,34 +242,24 @@ const getLeadById = async (req, res) => {
 };
 
 const updateLead = async (req, res) => {
-  const t = await sequelize.transaction();
   try {
     const { id } = req.params;
 
-    const lead = await Lead.findByPk(id, { transaction: t });
-    if (!lead) {
-      await t.rollback();
-      return resError(res, "Lead not found", 404);
+    const lead = await Lead.findByPk(id);
+    if (!lead) return resError(res, "Lead not found", 404);
+
+    if (req.user.role === "sales_rep" && lead.assignee_id !== req.user.id) {
+      return resError(res, "Sales rep can only update leads assigned to them", 403);
     }
 
-    if (req.user.role === "sales_rep") {
-      const latest = await LeadAssignment.findOne({
-        where: { lead_id: id },
-        order: [["id", "DESC"]],
-        attributes: ["assignee_id"],
-        transaction: t,
-      });
+    const { first_name, last_name, company, country, status_id, source_id, notes, note_datetime } = req.body;
+    const email = req.body.email === undefined ? undefined : normalizeEmail(req.body.email);
+    const phone = req.body.phone === undefined ? undefined : normalizePhone(req.body.phone);
 
-      const currentAssigneeId = latest?.assignee_id ?? null;
-
-      if (currentAssigneeId !== req.user.id) {
-        await t.rollback();
-        return resError(res, "Sales rep can only update leads assigned to them", 403);
-      }
+    if (email && !validator.isEmail(email)) return resError(res, "Invalid email format", 400);
+    if (await findDuplicateLead({ email, phone, ignoreId: lead.id })) {
+      return resError(res, DUPLICATE_LEAD_MESSAGE, 409);
     }
-
-    const { first_name, last_name, company, email, phone, country, status_id, source_id, notes, note_datetime } =
-      req.body;
 
     if (first_name !== undefined) lead.first_name = first_name;
     if (last_name !== undefined) lead.last_name = last_name;
@@ -353,43 +275,38 @@ const updateLead = async (req, res) => {
     if (note_datetime !== undefined && note_datetime !== null && String(note_datetime).trim() !== "") {
       parsedNoteDateTime = new Date(note_datetime);
 
-      if (isNaN(parsedNoteDateTime.getTime())) {
-        await t.rollback();
-        return resError(res, "Invalid note date/time", 400);
-      }
-
+      if (isNaN(parsedNoteDateTime.getTime())) return resError(res, "Invalid note date/time", 400);
       if (parsedNoteDateTime.getTime() > Date.now()) {
-        await t.rollback();
         return resError(res, "Note date/time cannot be in the future", 400);
       }
     }
 
     lead.updated_by = req.user.id;
-    await lead.save({ transaction: t });
 
-    if (typeof notes === "string" && notes.trim().length > 0) {
-      const notePayload = {
-        lead_id: lead.id,
-        author_id: req.user.id,
-        body: notes.trim(),
-      };
+    await sequelize.transaction(async (t) => {
+      await lead.save({ transaction: t });
 
-      if (parsedNoteDateTime) {
-        notePayload.created_at = parsedNoteDateTime;
+      if (typeof notes === "string" && notes.trim().length > 0) {
+        const notePayload = {
+          lead_id: lead.id,
+          author_id: req.user.id,
+          body: notes.trim(),
+        };
+
+        if (parsedNoteDateTime) {
+          notePayload.created_at = parsedNoteDateTime;
+        }
+
+        const note = await LeadNote.create(notePayload, { transaction: t });
+
+        await lead.update({ updated_at: note.created_at }, { transaction: t });
       }
+    });
 
-      const note = await LeadNote.create(notePayload, { transaction: t });
-
-      await lead.update({ updated_at: note.created_at }, { transaction: t });
-    }
-
-    await t.commit();
     return resSuccess(res, lead);
   } catch (err) {
+    if (err instanceof UniqueConstraintError) return resError(res, DUPLICATE_LEAD_MESSAGE, 409);
     console.error("UpdateLead Error:", err);
-    try {
-      await t.rollback();
-    } catch (_) {}
     return resError(res, "Internal server error", 500);
   }
 };
@@ -420,11 +337,9 @@ const assignLead = async (req, res) => {
     const user = await User.findByPk(assignee_id);
     if (!user) return resError(res, "Assignee not found", 404);
 
-    const assignment = await LeadAssignment.create({
-      lead_id: id,
-      assignee_id,
-      assigned_by: req.user.id,
-    });
+    const [assignment] = await sequelize.transaction((t) =>
+      assignLeads({ leadIds: [lead.id], assigneeId: user.id, assignedBy: req.user.id, transaction: t }),
+    );
 
     return resSuccess(res, assignment, 201);
   } catch (err) {

@@ -1,8 +1,6 @@
-const { Op, literal } = require("sequelize");
-const { Lead, LeadStatus, LeadSource, LeadAssignment, User } = require("../models");
+const { Op } = require("sequelize");
+const { Lead, LeadStatus, LeadSource, User } = require("../models");
 const { resSuccess, resError } = require("../utils/responseUtil");
-
-const LATEST_ASSIGNMENT_IDS = literal(`(SELECT MAX(id) FROM lead_assignments GROUP BY lead_id)`);
 
 function buildExportQueryParts(req) {
   const { status_ids, source_ids, assignee_ids } =
@@ -35,22 +33,14 @@ function buildExportQueryParts(req) {
         .filter(Boolean)
     : [];
 
-  const assignmentWhere = { id: { [Op.in]: LATEST_ASSIGNMENT_IDS } };
-
   if (parsedAssigneeIds.length > 0) {
-    assignmentWhere.assignee_id = { [Op.in]: parsedAssigneeIds };
+    where.assignee_id = { [Op.in]: parsedAssigneeIds };
   }
 
   const include = [
     { model: LeadStatus, attributes: ["id", "value", "label"] },
     { model: LeadSource, attributes: ["id", "value", "label"] },
-    {
-      model: LeadAssignment,
-      as: "LeadAssignments",
-      required: parsedAssigneeIds.length > 0,
-      where: assignmentWhere,
-      include: [{ model: User, as: "assignee", attributes: ["id", "full_name"] }],
-    },
+    { model: User, as: "assignee", attributes: ["id", "full_name"] },
   ];
 
   return { where, include };
@@ -86,7 +76,7 @@ function leadToCsvRow(l) {
     csvEscape(l.country || ""),
     csvEscape(l?.LeadStatus?.label || ""),
     csvEscape(l?.LeadSource?.label || ""),
-    csvEscape(l?.LeadAssignments?.[0]?.assignee?.full_name || ""),
+    csvEscape(l?.assignee?.full_name || ""),
   ];
   return cells.join(CSV_DELIM) + CRLF;
 }
