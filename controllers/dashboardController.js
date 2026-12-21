@@ -1,37 +1,12 @@
-const {
-  Lead,
-  LeadStatus,
-  LeadSource,
-  LeadAssignment,
-} = require("../models");
+const { Lead, LeadStatus, LeadSource, User, Role } = require("../models");
 const { Op, fn, col, literal } = require("sequelize");
 const { resSuccess, resError } = require("../utils/responseUtil");
 const { getVisibleUserIds } = require("../utils/accessUtil");
+const { UTC_OFFSET_HOURS, toDay, dayStart } = require("../utils/dateUtil");
 
 // ==============================
 // Shared helpers
 // ==============================
-
-/** Build the include used to scope by assignees via LeadAssignments */
-const buildAssignmentInclude = (assigneeIdsOrNull) => {
-  if (!assigneeIdsOrNull) {
-    // admin: no restriction; optional join
-    return {
-      model: LeadAssignment,
-      as: "LeadAssignments",
-      attributes: [],
-      required: false,
-    };
-  }
-  // scoped roles
-  return {
-    model: LeadAssignment,
-    as: "LeadAssignments",
-    attributes: [],
-    required: true,
-    where: { assignee_id: { [Op.in]: assigneeIdsOrNull } },
-  };
-};
 
 /** Normalize breakdown so it returns ALL statuses with zeroes where missing */
 const normalizeStatusBreakdown = (allStatuses, countedRows) => {
@@ -61,96 +36,29 @@ const normalizeSourceBreakdown = (allSources, countedRows) => {
   }));
 };
 
-/** Core summary builder used by role-specific handlers */
-const buildSummary = async ({
-  assigneeIds = null,
-  recentLimit = 10,
-  includeAdminKPIs = false,
-  adminUserId = null, // needed to compute "unassignedLeads" per your definition
-}) => {
-  const assignmentInclude = buildAssignmentInclude(assigneeIds);
-
-  // Fetch master lists (for zero-filling)
-  const [allStatuses, allSources] = await Promise.all([
-    LeadStatus.findAll({ attributes: ["id", "value", "label"], order: [["id", "ASC"]] }),
-    LeadSource.findAll({ attributes: ["id", "value", "label"], order: [["id", "ASC"]] }),
-  ]);
-
-  // total (distinct)
-  const totalLeads = await Lead.count({
-    include: [assignmentInclude],
-    distinct: true,
-    col: "id",
-  });
-
-  // KPIs
-  let unassignedLeads = 0; // per requirement: "unassigned" == assigned to the admin
-  let newThisWeek = 0;
-
-  if (includeAdminKPIs) {
-    // Count leads assigned to the CURRENT admin user
-    unassignedLeads = await Lead.count({
-      include: [
-        {
-          model: LeadAssignment,
-          as: "LeadAssignments",
-          attributes: [],
-          required: true,
-          where: { assignee_id: adminUserId },
-        },
-      ],
-      distinct: true,
-      col: "id",
-    });
-
-    const sevenDaysAgo = new Date();
-    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-
-    newThisWeek = await Lead.count({
-      where: { created_at: { [Op.gte]: sevenDaysAgo } },
-      include: [assignmentInclude],
-      distinct: true,
-      col: "id",
-    });
-  }
-
-  // Breakdown by Status
-  const rawStatusRows = await Lead.findAll({
-    attributes: ["status_id", [fn("COUNT", fn("DISTINCT", col("Lead.id"))), "count"]],
-    include: [assignmentInclude, { model: LeadStatus, attributes: [] }],
-    group: ["status_id"],
-    raw: true,
-  });
-  const leadsByStatus = normalizeStatusBreakdown(allStatuses, rawStatusRows);
-
-  // Breakdown by Source
-  const rawSourceRows = await Lead.findAll({
-    attributes: ["source_id", [fn("COUNT", fn("DISTINCT", col("Lead.id"))), "count"]],
-    include: [assignmentInclude, { model: LeadSource, attributes: [] }],
-    group: ["source_id"],
-    raw: true,
-  });
-  const leadsBySource = normalizeSourceBreakdown(allSources, rawSourceRows);
-
-  // Recent leads list
-  const recentLeads = await Lead.findAll({
-    attributes: ["id", "first_name", "last_name", "email", "company", "created_at"],
+/** The leads a user holds now, latest assigned first */
+const findRecentAssignments = async (userId, limit) => {
+  const leads = await Lead.findAll({
+    attributes: ["id", "first_name", "last_name", "email", "company", "created_at", "updated_at", "assigned_at"],
+    where: { assignee_id: userId },
     include: [
-      assignmentInclude,
       { model: LeadStatus, attributes: ["id", "value", "label"] },
       { model: LeadSource, attributes: ["id", "value", "label"] },
     ],
-    order: [["created_at", "DESC"]],
-    limit: recentLimit,
+    order: [
+      ["assigned_at", "DESC"],
+      ["id", "DESC"],
+    ],
+    limit,
   });
 
-  return {
-    totalLeads,
-    leadsByStatus,
-    leadsBySource,
-    recentLeads,
-    ...(includeAdminKPIs ? { unassignedLeads, newThisWeek } : {}),
-  };
+  return leads.map((lead) => ({
+    id: lead.id,
+    lead_id: lead.id,
+    assignee_id: userId,
+    assigned_at: lead.assigned_at,
+    Lead: lead,
+  }));
 };
 
 // ==============================
@@ -163,13 +71,54 @@ const buildSummary = async ({
 const getAdminSummary = async (req, res) => {
   try {
     const recentLimit = Number(req.query.recentLimit) > 0 ? Number(req.query.recentLimit) : 10;
-    const data = await buildSummary({
-      assigneeIds: null, // admin sees all
-      recentLimit,
-      includeAdminKPIs: true,
-      adminUserId: req.user.id,
+
+    // Fetch master lists (for zero-filling)
+    const [allStatuses, allSources] = await Promise.all([
+      LeadStatus.findAll({ attributes: ["id", "value", "label"], order: [["id", "ASC"]] }),
+      LeadSource.findAll({ attributes: ["id", "value", "label"], order: [["id", "ASC"]] }),
+    ]);
+
+    const totalLeads = await Lead.count();
+
+    // New and imported leads start with an admin, so held by an admin means nobody works on it yet.
+    const unassignedLeads = await Lead.count({
+      where: { [Op.or]: [{ assignee_id: null }, { "$assignee.Role.value$": "admin" }] },
+      include: [{ model: User, as: "assignee", attributes: [], include: [{ model: Role, attributes: [] }] }],
     });
-    return resSuccess(res, data);
+
+    const sevenDaysAgo = new Date();
+    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+    const newThisWeek = await Lead.count({ where: { created_at: { [Op.gte]: sevenDaysAgo } } });
+
+    const rawStatusRows = await Lead.findAll({
+      attributes: ["status_id", [fn("COUNT", col("id")), "count"]],
+      group: ["status_id"],
+      raw: true,
+    });
+    const rawSourceRows = await Lead.findAll({
+      attributes: ["source_id", [fn("COUNT", col("id")), "count"]],
+      group: ["source_id"],
+      raw: true,
+    });
+
+    const recentLeads = await Lead.findAll({
+      attributes: ["id", "first_name", "last_name", "email", "company", "created_at"],
+      include: [
+        { model: LeadStatus, attributes: ["id", "value", "label"] },
+        { model: LeadSource, attributes: ["id", "value", "label"] },
+      ],
+      order: [["created_at", "DESC"]],
+      limit: recentLimit,
+    });
+
+    return resSuccess(res, {
+      totalLeads,
+      leadsByStatus: normalizeStatusBreakdown(allStatuses, rawStatusRows),
+      leadsBySource: normalizeSourceBreakdown(allSources, rawSourceRows),
+      recentLeads,
+      unassignedLeads,
+      newThisWeek,
+    });
   } catch (err) {
     console.error("Dashboard Admin Summary Error:", err);
     return resError(res, "Failed to fetch admin summary");
@@ -189,47 +138,13 @@ const getManagerSummary = async (req, res) => {
     // Resolve manager scope (self + team members)
     const assignee_ids = await getVisibleUserIds(req.user);
 
-    // Subquery: lead_ids whose LATEST assignment belongs to assignee_ids
-    const inScopeLeadIds = (() => {
-      if (!assignee_ids?.length) return literal("(SELECT 0)");
-      const ids = assignee_ids.join(",");
-      return literal(`
-        (
-          SELECT la.lead_id
-          FROM lead_assignments la
-          INNER JOIN (
-            SELECT lead_id, MAX(id) AS max_id
-            FROM lead_assignments
-            GROUP BY lead_id
-          ) t ON t.max_id = la.id
-          WHERE la.assignee_id IN (${ids})
-        )
-      `);
-    })();
-
-    // Subquery: lead_ids whose latest assignment is the manager (self pipeline)
-    const selfLeadIds = literal(`
-      (
-        SELECT la.lead_id
-        FROM lead_assignments la
-        INNER JOIN (
-          SELECT lead_id, MAX(id) AS max_id
-          FROM lead_assignments
-          GROUP BY lead_id
-        ) t ON t.max_id = la.id
-        WHERE la.assignee_id = ${manager_id}
-      )
-    `);
-
     // Counts
     const [self_leads, team_leads] = await Promise.all([
-      Lead.count({ where: { id: { [Op.in]: selfLeadIds } } }),
-      Lead.count({ where: { id: { [Op.in]: inScopeLeadIds } } }),
+      Lead.count({ where: { assignee_id: manager_id } }),
+      Lead.count({ where: { assignee_id: assignee_ids } }),
     ]);
 
     // ------- Leads by member (normalize to include ALL team members with 0s) -------
-    const { User } = require("../models");
-
     // Fetch team users (display info)
     const teamUsers = await User.findAll({
       where: { id: { [Op.in]: assignee_ids } },
@@ -238,21 +153,15 @@ const getManagerSummary = async (req, res) => {
       raw: true,
     });
 
-    // Count only latest assignment per lead, grouped by assignee_id (within team)
-    const latestGroupedRows = await LeadAssignment.findAll({
-      attributes: ["assignee_id", [fn("COUNT", col("LeadAssignment.lead_id")), "count"]],
-      where: {
-        id: {
-          [Op.in]: literal(`(SELECT MAX(id) FROM lead_assignments GROUP BY lead_id)`),
-        },
-        assignee_id: { [Op.in]: assignee_ids },
-      },
+    const leadCountRows = await Lead.findAll({
+      attributes: ["assignee_id", [fn("COUNT", col("id")), "count"]],
+      where: { assignee_id: assignee_ids },
       group: ["assignee_id"],
       raw: true,
     });
 
     const countMap = new Map();
-    for (const r of latestGroupedRows) {
+    for (const r of leadCountRows) {
       countMap.set(String(r.assignee_id), Number(r.count || 0));
     }
 
@@ -270,7 +179,7 @@ const getManagerSummary = async (req, res) => {
     // Recent team leads (by created_at) within current team scope
     const recent_team_leads = await Lead.findAll({
       attributes: ["id", "first_name", "last_name", "email", "company", "created_at"],
-      where: { id: { [Op.in]: inScopeLeadIds } },
+      where: { assignee_id: assignee_ids },
       include: [
         { model: LeadStatus, attributes: ["id", "value", "label"] },
         { model: LeadSource, attributes: ["id", "value", "label"] },
@@ -299,20 +208,6 @@ const getSalesRepSummary = async (req, res) => {
     const recentLimit = Number(req.query.recentLimit) > 0 ? Number(req.query.recentLimit) : 8;
     const userId = req.user.id;
 
-    // Subquery: lead_ids whose LATEST assignment belongs to this user
-    const latestAssignedToMeLeadIds = literal(`
-      (
-        SELECT la.lead_id
-        FROM lead_assignments la
-        INNER JOIN (
-          SELECT lead_id, MAX(id) AS max_id
-          FROM lead_assignments
-          GROUP BY lead_id
-        ) t ON t.max_id = la.id
-        WHERE la.assignee_id = ${userId}
-      )
-    `);
-
     // Master lists (for zero-filling + metadata)
     const [allStatuses, allSources] = await Promise.all([
       LeadStatus.findAll({ attributes: ["id", "value", "label"], order: [["id", "ASC"]] }),
@@ -327,15 +222,15 @@ const getSalesRepSummary = async (req, res) => {
     const sevenDaysAgo = new Date();
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
 
-    // Total in my pipeline (latest assignment = me)
+    // Total in my pipeline
     const assigned = await Lead.count({
-      where: { id: { [Op.in]: latestAssignedToMeLeadIds } },
+      where: { assignee_id: userId },
     });
 
     // New this week (by created_at) in my pipeline
     const newThisWeek = await Lead.count({
       where: {
-        id: { [Op.in]: latestAssignedToMeLeadIds },
+        assignee_id: userId,
         created_at: { [Op.gte]: sevenDaysAgo },
       },
     });
@@ -344,7 +239,7 @@ const getSalesRepSummary = async (req, res) => {
     const inboxNew = newStatusId
       ? await Lead.count({
           where: {
-            id: { [Op.in]: latestAssignedToMeLeadIds },
+            assignee_id: userId,
             status_id: newStatusId,
           },
         })
@@ -353,7 +248,7 @@ const getSalesRepSummary = async (req, res) => {
     // Avg age (days) of leads in my pipeline
     const avgAgeRow = await Lead.findOne({
       attributes: [[fn("AVG", literal("DATEDIFF(NOW(), created_at)")), "avg_days"]],
-      where: { id: { [Op.in]: latestAssignedToMeLeadIds } },
+      where: { assignee_id: userId },
       raw: true,
     });
     const avgAgeDays = Number(avgAgeRow?.avg_days || 0);
@@ -361,14 +256,14 @@ const getSalesRepSummary = async (req, res) => {
     // ---------- Breakdown: by Status / by Source ----------
     const rawStatusRows = await Lead.findAll({
       attributes: ["status_id", [fn("COUNT", literal("*")), "count"]],
-      where: { id: { [Op.in]: latestAssignedToMeLeadIds } },
+      where: { assignee_id: userId },
       group: ["status_id"],
       raw: true,
     });
 
     const rawSourceRows = await Lead.findAll({
       attributes: ["source_id", [fn("COUNT", literal("*")), "count"]],
-      where: { id: { [Op.in]: latestAssignedToMeLeadIds } },
+      where: { assignee_id: userId },
       group: ["source_id"],
       raw: true,
     });
@@ -392,31 +287,13 @@ const getSalesRepSummary = async (req, res) => {
       LeadSource: { id: s.id, value: s.value, label: s.label },
     }));
 
-    // ---------- Recent assigned to me (latest assignment per lead) ----------
-    const recentAssigned = await LeadAssignment.findAll({
-      attributes: ["id", "lead_id", "assignee_id", "assigned_at"],
-      where: {
-        assignee_id: userId,
-        id: { [Op.in]: literal(`(SELECT MAX(id) FROM lead_assignments GROUP BY lead_id)`) },
-      },
-      include: [
-        {
-          model: Lead,
-          attributes: ["id", "first_name", "last_name", "email", "company", "created_at", "updated_at"],
-          include: [
-            { model: LeadStatus, attributes: ["id", "value", "label"] },
-            { model: LeadSource, attributes: ["id", "value", "label"] },
-          ],
-        },
-      ],
-      order: [["assigned_at", "DESC"]],
-      limit: recentLimit,
-    });
+    // ---------- Recent assigned to me ----------
+    const recentAssigned = await findRecentAssignments(userId, recentLimit);
 
     // ---------- Recent updates in my pipeline ----------
     const recentUpdates = await Lead.findAll({
       attributes: ["id", "first_name", "last_name", "email", "company", "created_at", "updated_at"],
-      where: { id: { [Op.in]: latestAssignedToMeLeadIds } },
+      where: { assignee_id: userId },
       include: [
         { model: LeadStatus, attributes: ["id", "value", "label"] },
         { model: LeadSource, attributes: ["id", "value", "label"] },
@@ -426,20 +303,21 @@ const getSalesRepSummary = async (req, res) => {
     });
 
     // ---------- Daily intake (last 14 days) ----------
-    const fourteenDaysAgo = new Date();
-    fourteenDaysAgo.setDate(fourteenDaysAgo.getDate() - 13); // inclusive 14-day window
+    const thirteenDaysAgo = new Date();
+    thirteenDaysAgo.setDate(thirteenDaysAgo.getDate() - 13);
+    const businessDay = literal(`DATE(created_at + INTERVAL ${UTC_OFFSET_HOURS} HOUR)`);
 
     const dailyRows = await Lead.findAll({
       attributes: [
-        [literal("DATE(created_at)"), "day"],
+        [businessDay, "day"],
         [fn("COUNT", literal("*")), "count"],
       ],
       where: {
-        id: { [Op.in]: latestAssignedToMeLeadIds },
-        created_at: { [Op.gte]: fourteenDaysAgo },
+        assignee_id: userId,
+        created_at: { [Op.gte]: dayStart(toDay(thirteenDaysAgo)) },
       },
-      group: [literal("DATE(created_at)")],
-      order: [literal("DATE(created_at) ASC")],
+      group: [businessDay],
+      order: [[businessDay, "ASC"]],
       raw: true,
     });
 
@@ -472,25 +350,7 @@ const getSalesRepSummary = async (req, res) => {
  */
 const getMyAssignments = async (req, res) => {
   try {
-    const { id } = req.user;
-
-    const assignments = await LeadAssignment.findAll({
-      where: { assignee_id: id },
-      include: [
-        {
-          model: Lead,
-          where: { assignee_id: id }, // not leads that have since moved to someone else
-          include: [
-            { model: LeadStatus, attributes: ["id", "value", "label"] },
-            { model: LeadSource, attributes: ["id", "value", "label"] },
-          ],
-        },
-      ],
-      order: [["assigned_at", "DESC"]],
-      limit: 25,
-    });
-
-    return resSuccess(res, assignments);
+    return resSuccess(res, await findRecentAssignments(req.user.id, 25));
   } catch (err) {
     console.error("Dashboard MyAssignments Error:", err);
     return resError(res, "Failed to fetch my assignments");

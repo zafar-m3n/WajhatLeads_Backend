@@ -1,18 +1,8 @@
-const { Op, fn, col, literal } = require("sequelize");
-const {
-  Lead,
-  LeadStatus,
-  LeadSource,
-  LeadNote,
-  LeadAssignment,
-  User,
-  Role,
-} = require("../models");
+const { Op, fn, col } = require("sequelize");
+const { Lead, LeadStatus, LeadSource, LeadNote, User, Role } = require("../models");
 const { resSuccess, resError } = require("../utils/responseUtil");
 const { getVisibleUserIds } = require("../utils/accessUtil");
-
-// Subquery: latest assignment row id per lead
-const LATEST_ASSIGNMENT_IDS = literal(`(SELECT MAX(id) FROM lead_assignments GROUP BY lead_id)`);
+const { dayStart, dayEnd } = require("../utils/dateUtil");
 
 const FIRST_YEAR = 2025;
 const LAST_YEAR = 2035;
@@ -41,56 +31,6 @@ const monthNames = [
   "December",
 ];
 
-const isValidDateObject = (value) => value instanceof Date && !Number.isNaN(value.getTime());
-
-const toUtcDateStart = (dateStr) => {
-  if (!dateStr || typeof dateStr !== "string") return null;
-
-  const parts = dateStr.split("-");
-  if (parts.length !== 3) return null;
-
-  const year = Number(parts[0]);
-  const month = Number(parts[1]);
-  const day = Number(parts[2]);
-
-  if (
-    !Number.isInteger(year) ||
-    !Number.isInteger(month) ||
-    !Number.isInteger(day) ||
-    month < 1 ||
-    month > 12 ||
-    day < 1 ||
-    day > 31
-  ) {
-    return null;
-  }
-
-  const date = new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
-
-  if (
-    !isValidDateObject(date) ||
-    date.getUTCFullYear() !== year ||
-    date.getUTCMonth() + 1 !== month ||
-    date.getUTCDate() !== day
-  ) {
-    return null;
-  }
-
-  return date;
-};
-
-const toUtcDateEnd = (dateStr) => {
-  const start = toUtcDateStart(dateStr);
-  if (!start) return null;
-
-  return new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate(), 23, 59, 59, 999));
-};
-
-const toYMD = (date) => {
-  if (!isValidDateObject(date)) return null;
-  return date.toISOString().slice(0, 10);
-};
-
 const buildMonthlyRange = (year, month) => {
   if (!Number.isInteger(year) || year < FIRST_YEAR || year > LAST_YEAR) {
     throw new Error(`Year must be between ${FIRST_YEAR} and ${LAST_YEAR}`);
@@ -100,25 +40,26 @@ const buildMonthlyRange = (year, month) => {
     throw new Error("Month must be between 1 and 12");
   }
 
-  const start = new Date(Date.UTC(year, month - 1, 1, 0, 0, 0, 0));
-  const end = new Date(Date.UTC(year, month, 0, 23, 59, 59, 999));
+  const yearMonth = `${year}-${String(month).padStart(2, "0")}`;
+  const from_date = `${yearMonth}-01`;
+  const to_date = `${yearMonth}-${new Date(Date.UTC(year, month, 0)).getUTCDate()}`;
 
   return {
     report_type: REPORT_TYPES.MONTHLY,
     year,
     month,
     date: null,
-    from_date: toYMD(start),
-    to_date: toYMD(end),
-    start,
-    end,
+    from_date,
+    to_date,
+    start: dayStart(from_date),
+    end: dayEnd(to_date),
     label: `${monthNames[month - 1]} ${year}`,
   };
 };
 
 const buildDailyRange = (dateStr) => {
-  const start = toUtcDateStart(dateStr);
-  const end = toUtcDateEnd(dateStr);
+  const start = dayStart(dateStr);
+  const end = dayEnd(dateStr);
 
   if (!start || !end) {
     throw new Error("A valid date is required for daily reports");
@@ -128,18 +69,18 @@ const buildDailyRange = (dateStr) => {
     report_type: REPORT_TYPES.DAILY,
     year: null,
     month: null,
-    date: toYMD(start),
-    from_date: toYMD(start),
-    to_date: toYMD(start),
+    date: dateStr,
+    from_date: dateStr,
+    to_date: dateStr,
     start,
     end,
-    label: toYMD(start),
+    label: dateStr,
   };
 };
 
 const buildCustomRange = (fromDateStr, toDateStr) => {
-  const start = toUtcDateStart(fromDateStr);
-  const end = toUtcDateEnd(toDateStr);
+  const start = dayStart(fromDateStr);
+  const end = dayEnd(toDateStr);
 
   if (!start || !end) {
     throw new Error("Valid from_date and to_date are required for custom range reports");
@@ -154,11 +95,11 @@ const buildCustomRange = (fromDateStr, toDateStr) => {
     year: null,
     month: null,
     date: null,
-    from_date: toYMD(start),
-    to_date: toYMD(end),
+    from_date: fromDateStr,
+    to_date: toDateStr,
     start,
     end,
-    label: `${toYMD(start)} to ${toYMD(end)}`,
+    label: `${fromDateStr} to ${toDateStr}`,
   };
 };
 
@@ -188,56 +129,32 @@ function parseReportPeriod(req) {
   throw new Error("report_type must be one of: monthly, daily, custom_range");
 }
 
-const resolveScope = async ({ userId, role }) => {
-  if (role === "admin") {
-    return {
-      scopeType: "all",
-      scopedUserIds: null,
-    };
-  }
+const SCOPE_TYPES = { admin: "all", manager: "team", sales_rep: "self" };
 
-  if (role === "manager") {
-    const scopedUserIds = await getVisibleUserIds({ id: userId, role });
+const duringPeriod = ({ start, end }) => ({ [Op.gte]: start, [Op.lte]: end });
 
-    return {
-      scopeType: "team",
-      scopedUserIds,
-    };
-  }
+// Reps with calls or sales in the period, so deactivating someone does not change a past report.
+const findRepIdsWithActivity = async (period) => {
+  const [callers, sellers] = await Promise.all([
+    LeadNote.findAll({ attributes: ["author_id"], where: { created_at: duringPeriod(period) }, group: ["author_id"] }),
+    Lead.findAll({ attributes: ["converted_by"], where: { converted_at: duringPeriod(period) }, group: ["converted_by"] }),
+  ]);
 
-  if (role === "sales_rep") {
-    return {
-      scopeType: "self",
-      scopedUserIds: [userId],
-    };
-  }
-
-  throw new Error("Forbidden for this role");
+  return [...callers.map((note) => note.author_id), ...sellers.map((lead) => lead.converted_by)].filter(Boolean);
 };
 
-const getAccessibleAgents = async ({ scopeType, scopedUserIds, userId }) => {
-  const agentWhere = { is_active: true };
+const getAccessibleAgents = async (user, period) => {
+  const visibleUserIds = await getVisibleUserIds(user);
+  const agentWhere = { [Op.or]: [{ is_active: true }] };
+  if (visibleUserIds) agentWhere.id = visibleUserIds;
+  if (period) agentWhere[Op.or].push({ id: await findRepIdsWithActivity(period) });
 
-  if (scopeType === "self") {
-    agentWhere.id = userId;
-  } else if (scopeType === "team" && Array.isArray(scopedUserIds) && scopedUserIds.length) {
-    agentWhere.id = { [Op.in]: scopedUserIds };
-  }
-
-  const agentUsers = await User.findAll({
+  return User.findAll({
     where: agentWhere,
-    include: [
-      {
-        model: Role,
-        attributes: [],
-        where: { value: "sales_rep" },
-      },
-    ],
+    include: [{ model: Role, attributes: [], where: { value: "sales_rep" } }],
     attributes: ["id", "full_name", "email"],
     order: [["full_name", "ASC"]],
   });
-
-  return agentUsers;
 };
 
 const resolveSelectedAgentIds = ({ req, accessibleAgents, role, userId }) => {
@@ -267,23 +184,6 @@ const resolveSelectedAgentIds = ({ req, accessibleAgents, role, userId }) => {
   }
 
   return [agentId];
-};
-
-const buildNotesWhere = ({ start, end, agentIds, scopeType }) => {
-  const notesWhere = {
-    created_at: {
-      [Op.gte]: start,
-      [Op.lte]: end,
-    },
-  };
-
-  if (Array.isArray(agentIds) && agentIds.length) {
-    notesWhere.author_id = { [Op.in]: agentIds };
-  } else if (scopeType !== "all") {
-    notesWhere.author_id = { [Op.in]: [-1] };
-  }
-
-  return notesWhere;
 };
 
 const buildCallStatistics = async ({ agentUsers, notesWhere }) => {
@@ -328,38 +228,19 @@ const buildCallStatistics = async ({ agentUsers, notesWhere }) => {
   return { callStatistics, callCountsMap };
 };
 
-const buildCallsBySource = async ({ agentUsers, notesWhere, start, end }) => {
-  if (!agentUsers.length) return [];
-
-  const callsBySourceRows = await LeadNote.findAll({
+const buildCallsBySource = async ({ notesWhere }) => {
+  const rows = await LeadNote.findAll({
     where: notesWhere,
     attributes: [
       [col("Lead.source_id"), "source_id"],
       [fn("COUNT", col("LeadNote.id")), "call_count"],
     ],
-    include: [
-      {
-        model: Lead,
-        attributes: [],
-        where: {
-          updated_at: {
-            [Op.gte]: start,
-            [Op.lte]: end,
-          },
-        },
-        include: [
-          {
-            model: LeadSource,
-            attributes: ["id", "label", "value"],
-          },
-        ],
-      },
-    ],
+    include: [{ model: Lead, attributes: [], include: [{ model: LeadSource, attributes: ["label", "value"] }] }],
     group: ["Lead.source_id", "Lead->LeadSource.id", "Lead->LeadSource.label", "Lead->LeadSource.value"],
     raw: true,
   });
 
-  return callsBySourceRows.map((row) => ({
+  return rows.map((row) => ({
     source_id: row.source_id,
     label: row["Lead.LeadSource.label"] || null,
     value: row["Lead.LeadSource.value"] || null,
@@ -367,128 +248,58 @@ const buildCallsBySource = async ({ agentUsers, notesWhere, start, end }) => {
   }));
 };
 
-const buildSalesFromCalls = async ({
-  customerStatus,
-  start,
-  end,
-  notesWhere,
-  scopeType,
-  scopedUserIds,
-  userId,
-  selectedAgentIds,
-}) => {
-  const salesFromCalls = {
-    totalCustomers: 0,
-    bySource: [],
-  };
-
-  const conversionsMap = new Map();
-
-  if (!customerStatus || !selectedAgentIds.length) {
-    return { salesFromCalls, conversionsMap };
-  }
-
-  const leadsWithCallsRows = await LeadNote.findAll({
-    where: notesWhere,
-    attributes: [[fn("DISTINCT", col("lead_id")), "lead_id"]],
+const buildSales = async ({ agentIds, period }) => {
+  const rows = await Lead.findAll({
+    where: { converted_at: duringPeriod(period), converted_by: agentIds },
+    attributes: ["converted_by", "source_id", [fn("COUNT", col("Lead.id")), "count"]],
+    include: [{ model: LeadSource, attributes: ["label", "value"] }],
+    group: ["converted_by", "source_id", "LeadSource.id", "LeadSource.label", "LeadSource.value"],
     raw: true,
   });
 
-  const leadIdsWithCallsInPeriod = new Set(
-    leadsWithCallsRows.map((row) => Number(row.lead_id)).filter((id) => !Number.isNaN(id)),
-  );
-
-  if (!leadIdsWithCallsInPeriod.size) {
-    return { salesFromCalls, conversionsMap };
-  }
-
-  const salesWhere = {
-    status_id: customerStatus.id,
-    updated_at: {
-      [Op.gte]: start,
-      [Op.lte]: end,
-    },
-  };
-
-  const assignmentWhere = {
-    id: { [Op.in]: LATEST_ASSIGNMENT_IDS },
-  };
-
-  if (scopeType === "team" && Array.isArray(scopedUserIds) && scopedUserIds.length) {
-    assignmentWhere.assignee_id = { [Op.in]: scopedUserIds };
-  } else if (scopeType === "self") {
-    assignmentWhere.assignee_id = userId;
-  }
-
-  const customerLeadsRaw = await Lead.findAll({
-    where: salesWhere,
-    attributes: ["id", "source_id"],
-    include: [
-      {
-        model: LeadSource,
-        attributes: ["id", "label", "value"],
-      },
-      {
-        model: LeadAssignment,
-        as: "LeadAssignments",
-        attributes: ["assignee_id"],
-        required: true,
-        where: assignmentWhere,
-      },
-    ],
-  });
-
-  const allowedSelectedAgentIds = new Set(selectedAgentIds);
-
-  const customerLeads = customerLeadsRaw.filter((lead) => {
-    if (!leadIdsWithCallsInPeriod.has(Number(lead.id))) return false;
-
-    const latestAssignment = Array.isArray(lead.LeadAssignments) ? lead.LeadAssignments[0] : null;
-    const assigneeId = latestAssignment ? Number(latestAssignment.assignee_id) : null;
-
-    return assigneeId && allowedSelectedAgentIds.has(assigneeId);
-  });
-
+  const conversionsMap = new Map();
   const bySourceMap = new Map();
 
-  for (const lead of customerLeads) {
-    const sourceId = lead.source_id || 0;
-    const mapKey = String(sourceId);
+  for (const row of rows) {
+    const count = Number(row.count);
+    conversionsMap.set(row.converted_by, (conversionsMap.get(row.converted_by) || 0) + count);
 
-    const current = bySourceMap.get(mapKey) || {
-      source_id: sourceId,
-      label: lead.LeadSource ? lead.LeadSource.label : null,
-      value: lead.LeadSource ? lead.LeadSource.value : null,
+    const source_id = row.source_id || 0;
+    const source = bySourceMap.get(source_id) || {
+      source_id,
+      label: row["LeadSource.label"],
+      value: row["LeadSource.value"],
       count: 0,
     };
-
-    current.count += 1;
-    bySourceMap.set(mapKey, current);
-
-    const latestAssignment = Array.isArray(lead.LeadAssignments) ? lead.LeadAssignments[0] : null;
-    const assigneeId = latestAssignment ? Number(latestAssignment.assignee_id) : null;
-
-    if (assigneeId && allowedSelectedAgentIds.has(assigneeId)) {
-      const previous = conversionsMap.get(assigneeId) || 0;
-      conversionsMap.set(assigneeId, previous + 1);
-    }
+    source.count += count;
+    bySourceMap.set(source_id, source);
   }
 
+  const bySource = [...bySourceMap.values()].sort((a, b) => b.count - a.count);
+
   return {
-    salesFromCalls: {
-      totalCustomers: customerLeads.length,
-      bySource: Array.from(bySourceMap.values()).sort((a, b) => b.count - a.count),
-    },
+    salesFromCalls: { totalCustomers: bySource.reduce((sum, source) => sum + source.count, 0), bySource },
     conversionsMap,
   };
+};
+
+// How many leads assigned in the period each agent holds, per status or source as it is today.
+const countLeadsByAgent = async ({ column, agentIds, period }) => {
+  const rows = await Lead.findAll({
+    attributes: ["assignee_id", column, [fn("COUNT", col("id")), "lead_count"]],
+    where: { assignee_id: agentIds, assigned_at: duringPeriod(period) },
+    group: ["assignee_id", column],
+    raw: true,
+  });
+
+  return new Map(rows.map((row) => [`${row.assignee_id}:${row[column]}`, Number(row.lead_count)]));
 };
 
 const buildAgentPerformance = async ({
   agentUsers,
   allStatuses,
   allSources,
-  start,
-  end,
+  period,
   callCountsMap,
   conversionsMap,
 }) => {
@@ -512,99 +323,26 @@ const buildAgentPerformance = async ({
     return agentPerformance;
   }
 
-  const statusRows = await LeadAssignment.findAll({
-    attributes: [
-      "assignee_id",
-      [col("Lead.status_id"), "status_id"],
-      [fn("COUNT", col("LeadAssignment.lead_id")), "lead_count"],
-    ],
-    where: {
-      id: { [Op.in]: LATEST_ASSIGNMENT_IDS },
-      assignee_id: { [Op.in]: agentIds },
-      assigned_at: {
-        [Op.gte]: start,
-        [Op.lte]: end,
-      },
-    },
-    include: [
-      {
-        model: Lead,
-        attributes: [],
-      },
-    ],
-    group: ["LeadAssignment.assignee_id", "Lead.status_id"],
-    raw: true,
-  });
-
-  const statusCountsByAgent = new Map();
-  for (const row of statusRows) {
-    const assigneeId = String(row.assignee_id);
-    const statusId = String(row.status_id || 0);
-    const count = Number(row.lead_count || 0);
-
-    if (!statusCountsByAgent.has(assigneeId)) {
-      statusCountsByAgent.set(assigneeId, new Map());
-    }
-
-    const innerMap = statusCountsByAgent.get(assigneeId);
-    innerMap.set(statusId, (innerMap.get(statusId) || 0) + count);
-  }
-
-  const sourceRows = await LeadAssignment.findAll({
-    attributes: [
-      "assignee_id",
-      [col("Lead.source_id"), "source_id"],
-      [fn("COUNT", col("LeadAssignment.lead_id")), "lead_count"],
-    ],
-    where: {
-      id: { [Op.in]: LATEST_ASSIGNMENT_IDS },
-      assignee_id: { [Op.in]: agentIds },
-      assigned_at: {
-        [Op.gte]: start,
-        [Op.lte]: end,
-      },
-    },
-    include: [
-      {
-        model: Lead,
-        attributes: [],
-      },
-    ],
-    group: ["LeadAssignment.assignee_id", "Lead.source_id"],
-    raw: true,
-  });
-
-  const sourceCountsByAgent = new Map();
-  for (const row of sourceRows) {
-    const assigneeId = String(row.assignee_id);
-    const sourceId = String(row.source_id || 0);
-    const count = Number(row.lead_count || 0);
-
-    if (!sourceCountsByAgent.has(assigneeId)) {
-      sourceCountsByAgent.set(assigneeId, new Map());
-    }
-
-    const innerMap = sourceCountsByAgent.get(assigneeId);
-    innerMap.set(sourceId, (innerMap.get(sourceId) || 0) + count);
-  }
+  const [statusCountsMap, sourceCountsMap] = await Promise.all([
+    countLeadsByAgent({ column: "status_id", agentIds, period }),
+    countLeadsByAgent({ column: "source_id", agentIds, period }),
+  ]);
 
   const agents = agentUsers.map((user) => {
     const agentId = user.id;
-    const statusMap = statusCountsByAgent.get(String(agentId)) || new Map();
-    const sourceMap = sourceCountsByAgent.get(String(agentId)) || new Map();
 
     const statusCounts = allStatuses.map((status) => ({
       status_id: status.id,
       status_value: status.value,
       status_label: status.label,
-      count: statusMap.get(String(status.id)) || 0,
+      count: statusCountsMap.get(`${agentId}:${status.id}`) || 0,
     }));
 
     const sourceCounts = allSources.map((source) => ({
       source_id: source.id,
       source_value: source.value,
       source_label: source.label,
-      count: sourceMap.get(String(source.id)) || 0,
+      count: sourceCountsMap.get(`${agentId}:${source.id}`) || 0,
     }));
 
     const callsThisPeriod = callCountsMap.get(agentId) || 0;
@@ -616,7 +354,6 @@ const buildAgentPerformance = async ({
       full_name: user.full_name,
       email: user.email,
       calls_this_period: callsThisPeriod,
-      calls_this_month: callsThisPeriod, // kept for backward compatibility
       conversions_this_period: conversionsThisPeriod,
       conversion_rate: conversionRate,
       status_counts: statusCounts,
@@ -646,22 +383,11 @@ const getReportAgents = async (req, res) => {
   try {
     const { id: userId, role } = req.user;
 
-    let scope;
-    try {
-      scope = await resolveScope({ userId, role });
-    } catch (err) {
-      return resError(res, err.message, 403);
-    }
-
-    const accessibleAgents = await getAccessibleAgents({
-      scopeType: scope.scopeType,
-      scopedUserIds: scope.scopedUserIds,
-      userId,
-    });
+    const accessibleAgents = await getAccessibleAgents(req.user);
 
     return resSuccess(res, {
       scope: {
-        type: scope.scopeType,
+        type: SCOPE_TYPES[role],
         user_id: userId,
       },
       agents: accessibleAgents.map((agent) => ({
@@ -698,16 +424,6 @@ const getReports = async (req, res) => {
       return resError(res, err.message, 400);
     }
 
-    let scope;
-    try {
-      scope = await resolveScope({ userId, role });
-    } catch (err) {
-      return resError(res, err.message, 403);
-    }
-
-    const { scopeType, scopedUserIds } = scope;
-    const { start, end } = period;
-
     const allStatuses = await LeadStatus.findAll({
       attributes: ["id", "value", "label"],
       order: [["id", "ASC"]],
@@ -718,17 +434,7 @@ const getReports = async (req, res) => {
       order: [["id", "ASC"]],
     });
 
-    const customerStatus = allStatuses.find((status) => {
-      const value = String(status.value || "").toLowerCase();
-      const label = String(status.label || "").toLowerCase();
-      return value === "customer" || label === "customer";
-    });
-
-    const accessibleAgents = await getAccessibleAgents({
-      scopeType,
-      scopedUserIds,
-      userId,
-    });
+    const accessibleAgents = await getAccessibleAgents(req.user, period);
 
     let selectedAgentIds;
     try {
@@ -743,42 +449,22 @@ const getReports = async (req, res) => {
     }
 
     const filteredAgentUsers = accessibleAgents.filter((agent) => selectedAgentIds.includes(agent.id));
-    const notesWhere = buildNotesWhere({
-      start,
-      end,
-      agentIds: selectedAgentIds,
-      scopeType,
-    });
+    const notesWhere = { created_at: duringPeriod(period), author_id: selectedAgentIds };
 
     const { callStatistics, callCountsMap } = await buildCallStatistics({
       agentUsers: filteredAgentUsers,
       notesWhere,
     });
 
-    const callsBySource = await buildCallsBySource({
-      agentUsers: filteredAgentUsers,
-      notesWhere,
-      start,
-      end,
-    });
+    const callsBySource = await buildCallsBySource({ notesWhere });
 
-    const { salesFromCalls, conversionsMap } = await buildSalesFromCalls({
-      customerStatus,
-      start,
-      end,
-      notesWhere,
-      scopeType,
-      scopedUserIds,
-      userId,
-      selectedAgentIds,
-    });
+    const { salesFromCalls, conversionsMap } = await buildSales({ agentIds: selectedAgentIds, period });
 
     const agentPerformance = await buildAgentPerformance({
       agentUsers: filteredAgentUsers,
       allStatuses,
       allSources,
-      start,
-      end,
+      period,
       callCountsMap,
       conversionsMap,
     });
@@ -791,12 +477,12 @@ const getReports = async (req, res) => {
         date: period.date,
         from_date: period.from_date,
         to_date: period.to_date,
-        start,
-        end,
+        start: period.start,
+        end: period.end,
         label: period.label,
       },
       scope: {
-        type: scopeType,
+        type: SCOPE_TYPES[role],
         user_id: userId,
       },
       filters: {
@@ -812,7 +498,6 @@ const getReports = async (req, res) => {
         callsBySource,
         salesFromCalls,
         agentPerformance,
-        monthlyPerformance: agentPerformance, // kept for backward compatibility
       },
     });
   } catch (err) {
@@ -821,11 +506,7 @@ const getReports = async (req, res) => {
   }
 };
 
-// Backward-compatible alias if your route still uses getMonthlyReports
-const getMonthlyReports = getReports;
-
 module.exports = {
   getReports,
-  getMonthlyReports,
   getReportAgents,
 };
