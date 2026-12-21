@@ -1,25 +1,24 @@
 const bcrypt = require("bcrypt");
+const validator = require("validator");
 const { User, Role } = require("../models");
 const { resSuccess, resError } = require("../utils/responseUtil");
+const { sanitizeUser, normalizeEmail, passwordError } = require("../utils/userUtil");
 
 const BCRYPT_ROUNDS = parseInt(process.env.NODE_LEADHIVE_BCRYPT_SALT_ROUNDS || "10", 10);
 
-const sanitizeUser = (user) => {
-  const plain = user.toJSON();
-  delete plain.password_hash;
-  return plain;
-};
-
 const createUser = async (req, res) => {
   try {
-    const { full_name, email, password, role_id } = req.body;
+    const { full_name, password, role_id } = req.body;
+    const email = normalizeEmail(req.body.email || "");
 
     if (!full_name || !email || !password || !role_id) {
       return resError(res, "Missing required fields", 400);
     }
 
-    const existing = await User.findOne({ where: { email } });
-    if (existing) return resError(res, "Email already in use", 400);
+    if (!validator.isEmail(email)) return resError(res, "Invalid email", 400);
+
+    const invalidPassword = passwordError(password);
+    if (invalidPassword) return resError(res, invalidPassword, 400);
 
     const role = await Role.findByPk(role_id);
     if (!role) return resError(res, "Invalid role_id", 400);
@@ -32,6 +31,7 @@ const createUser = async (req, res) => {
       password_hash,
       role_id,
       is_active: true,
+      must_change_password: true,
     });
 
     const created = await User.findByPk(user.id, {
@@ -40,6 +40,7 @@ const createUser = async (req, res) => {
 
     return resSuccess(res, sanitizeUser(created), 201);
   } catch (err) {
+    if (err.name === "SequelizeUniqueConstraintError") return resError(res, "Email already in use", 409);
     console.error("CreateUser Error:", err);
     return resError(res, "Internal server error", 500);
   }
@@ -58,12 +59,7 @@ const getUsers = async (req, res) => {
     const offset = (page - 1) * limit;
 
     const { rows, count } = await User.findAndCountAll({
-      where: {
-        is_active: true,
-        id: {
-          [require("sequelize").Op.ne]: 1,
-        },
-      },
+      where: { is_active: true },
       include: [{ model: Role, attributes: ["id", "value", "label"] }],
       order: [["id", "ASC"]],
       offset,
@@ -112,13 +108,39 @@ const updateUser = async (req, res) => {
     const user = await User.findByPk(id);
     if (!user) return resError(res, "User not found", 404);
 
+    const isSelf = user.id === req.user.id;
+
+    // Only admins reach this, so blocking these two on yourself always leaves one active admin.
+    if (isSelf && is_active !== undefined && !is_active) {
+      return resError(res, "You cannot deactivate your own account", 400);
+    }
+    if (isSelf && role_id !== undefined && Number(role_id) !== user.role_id) {
+      return resError(res, "You cannot change your own role", 400);
+    }
+
+    if (email !== undefined) {
+      if (!validator.isEmail(normalizeEmail(email))) return resError(res, "Invalid email", 400);
+      user.email = normalizeEmail(email);
+    }
+
+    if (role_id !== undefined) {
+      const role = await Role.findByPk(role_id);
+      if (!role) return resError(res, "Invalid role_id", 400);
+      user.role_id = role.id;
+    }
+
     if (full_name !== undefined) user.full_name = full_name;
-    if (email !== undefined) user.email = email;
-    if (role_id !== undefined) user.role_id = role_id;
     if (is_active !== undefined) user.is_active = is_active;
 
     if (password !== undefined && String(password).trim() !== "") {
+      const invalidPassword = passwordError(password);
+      if (invalidPassword) return resError(res, invalidPassword, 400);
+
       user.password_hash = await bcrypt.hash(password, BCRYPT_ROUNDS);
+      user.password_changed_at = new Date().setMilliseconds(0);
+      user.must_change_password = !isSelf;
+      user.failed_login_count = 0;
+      user.locked_until = null;
     }
 
     await user.save();
@@ -129,6 +151,7 @@ const updateUser = async (req, res) => {
 
     return resSuccess(res, sanitizeUser(updated));
   } catch (err) {
+    if (err.name === "SequelizeUniqueConstraintError") return resError(res, "Email already in use", 409);
     console.error("UpdateUser Error:", err);
     return resError(res, "Internal server error", 500);
   }
@@ -140,6 +163,7 @@ const deleteUser = async (req, res) => {
 
     const user = await User.findByPk(id);
     if (!user) return resError(res, "User not found", 404);
+    if (user.id === req.user.id) return resError(res, "You cannot deactivate your own account", 400);
 
     user.is_active = false;
     await user.save();

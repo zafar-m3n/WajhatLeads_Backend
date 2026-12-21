@@ -21,14 +21,11 @@ app.use(morgan("dev"));
 
 app.use(
   cors({
-    origin: [process.env.NODE_LEADHIVE_FRONTEND_URL, "http://localhost:5173"],
+    origin: [process.env.NODE_LEADHIVE_FRONTEND_URL],
     credentials: true,
     methods: "GET,HEAD,PUT,PATCH,POST,DELETE",
   }),
 );
-
-// ✅ Serve static uploads folder
-app.use("/uploads", express.static("uploads"));
 
 // ✅ Routes
 const authRoutes = require("./routes/authRoutes");

@@ -3,9 +3,9 @@ require("dotenv").config();
 
 const { sequelize } = require("../config/database");
 const { User, Role } = require("../models");
+const { normalizeEmail, passwordError } = require("../utils/userUtil");
 
 const BCRYPT_ROUNDS = parseInt(process.env.NODE_LEADHIVE_BCRYPT_SALT_ROUNDS || "10", 10);
-const MIN_PASSWORD_LENGTH = 8;
 
 const createAdmin = async () => {
   const role = await Role.findOne({ where: { value: "admin" } });
@@ -18,7 +18,7 @@ const createAdmin = async () => {
   }
 
   const full_name = (process.env.NODE_LEADHIVE_ADMIN_NAME || "").trim();
-  const email = (process.env.NODE_LEADHIVE_ADMIN_EMAIL || "").trim().toLowerCase();
+  const email = normalizeEmail(process.env.NODE_LEADHIVE_ADMIN_EMAIL || "");
   const password = process.env.NODE_LEADHIVE_ADMIN_PASSWORD || "";
 
   if (!full_name || !email || !password) {
@@ -27,9 +27,8 @@ const createAdmin = async () => {
     );
   }
 
-  if (password.length < MIN_PASSWORD_LENGTH) {
-    throw new Error(`The admin password must be at least ${MIN_PASSWORD_LENGTH} characters.`);
-  }
+  const invalidPassword = passwordError(password);
+  if (invalidPassword) throw new Error(invalidPassword);
 
   const emailInUse = await User.findOne({ where: { email } });
   if (emailInUse) throw new Error("That email already belongs to a user who is not an admin.");

@@ -33,6 +33,24 @@ const User = sequelize.define(
       allowNull: false,
       defaultValue: true,
     },
+    must_change_password: {
+      type: DataTypes.BOOLEAN,
+      allowNull: false,
+      defaultValue: false,
+    },
+    password_changed_at: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
+    failed_login_count: {
+      type: DataTypes.INTEGER,
+      allowNull: false,
+      defaultValue: 0,
+    },
+    locked_until: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
     created_at: {
       type: DataTypes.DATE,
       allowNull: false,
