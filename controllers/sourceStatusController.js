@@ -1,6 +1,9 @@
 const { Op, fn, col, where } = require("sequelize");
 const { Lead, LeadSource, LeadStatus } = require("../models");
 
+// Reports and imports look these statuses up by their value.
+const PROTECTED_STATUSES = ["new", "customer"];
+
 // ---------- helpers ----------
 const toSnakeValue = (label) => {
   if (!label) return null;
@@ -233,9 +236,10 @@ const createLeadStatus = async (req, res) => {
     const value = toSnakeValue(label);
     if (!value) return res.status(400).json({ success: false, error: "Invalid label." });
 
-    const existing = await LeadStatus.findOne({ where: { value } });
+    // A renamed status keeps its value, so it can clash with a label nobody sees any more.
+    const existing = await LeadStatus.findOne({ where: { [Op.or]: [{ value }, { label }] } });
     if (existing) {
-      return res.status(409).json({ success: false, error: "Lead status already exists." });
+      return res.status(409).json({ success: false, error: `This lead status already exists as "${existing.label}".` });
     }
 
     const created = await LeadStatus.create({ label: label.slice(0, 80), value });
@@ -249,7 +253,7 @@ const createLeadStatus = async (req, res) => {
 /**
  * PUT /api/v1/admin/lead-statuses/:id
  * Body: { label }
- * - value is regenerated from label
+ * - value stays the same, because reports and imports depend on it
  */
 const updateLeadStatus = async (req, res) => {
   try {
@@ -265,7 +269,7 @@ const updateLeadStatus = async (req, res) => {
 
     // unique against others
     const conflict = await LeadStatus.findOne({
-      where: { value, id: { [Op.ne]: id } },
+      where: { [Op.or]: [{ value }, { label }], id: { [Op.ne]: item.id } },
       attributes: ["id"],
     });
     if (conflict) {
@@ -273,7 +277,6 @@ const updateLeadStatus = async (req, res) => {
     }
 
     item.label = label.slice(0, 80);
-    item.value = value;
     await item.save();
 
     return res.json({ success: true, data: item });
@@ -292,6 +295,9 @@ const deleteLeadStatus = async (req, res) => {
     const id = req.params.id;
     const item = await LeadStatus.findByPk(id);
     if (!item) return res.status(404).json({ success: false, error: "Lead status not found." });
+    if (PROTECTED_STATUSES.includes(item.value)) {
+      return res.status(409).json({ success: false, error: `"${item.label}" is needed by the system. You can rename it instead.` });
+    }
 
     const inUse = await Lead.count({ where: { status_id: id } });
     if (inUse > 0) {
