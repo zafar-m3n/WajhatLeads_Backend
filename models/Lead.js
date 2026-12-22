@@ -74,6 +74,14 @@ const Lead = sequelize.define(
       allowNull: true,
       references: { model: "users", key: "id" },
     },
+    remind_at: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
+    reminder_note: {
+      type: DataTypes.STRING(255),
+      allowNull: true,
+    },
     created_at: {
       type: DataTypes.DATE,
       allowNull: false,

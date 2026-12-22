@@ -1,4 +1,4 @@
-const { Op, UniqueConstraintError } = require("sequelize");
+const { col, Op, UniqueConstraintError } = require("sequelize");
 const validator = require("validator");
 const { Lead, LeadStatus, LeadSource, User, Role, LeadNote } = require("../models");
 const { sequelize } = require("../config/database");
@@ -7,8 +7,19 @@ const { normalizeEmail, normalizePhone, assignLeads, syncSales } = require("../u
 const { UNASSIGNED_LEADS, getVisibleUserIds, canAccessLead, findAssignableUsers } = require("../utils/accessUtil");
 const { dayStart, dayEnd } = require("../utils/dateUtil");
 const { parsePaging } = require("../utils/pagingUtil");
+const { parseReminder, reminderRange } = require("../utils/reminderUtil");
 
-const SORT_FIELDS = ["first_name", "last_name", "email", "company", "created_at", "updated_at", "assigned_at"];
+const SORT_FIELDS = [
+  "first_name",
+  "last_name",
+  "email",
+  "company",
+  "created_at",
+  "updated_at",
+  "assigned_at",
+  "remind_at",
+];
+const MAX_DUE_REMINDERS = 50;
 const DUPLICATE_LEAD_MESSAGE = "Lead with same email or phone already exists";
 
 const findDuplicateLead = async ({ email, phone, ignoreId = null }) => {
@@ -88,6 +99,7 @@ const getLeads = async (req, res) => {
       search,
       assigned_from,
       assigned_to,
+      reminder,
     } = req.query;
 
     const where = {};
@@ -164,6 +176,9 @@ const getLeads = async (req, res) => {
       };
     }
 
+    const remindAt = reminderRange(reminder);
+    if (remindAt) where.remind_at = remindAt;
+
     const { count, rows: leads } = await Lead.findAndCountAll({
       where,
       include: [
@@ -238,6 +253,7 @@ const updateLead = async (req, res) => {
     if (!lead || !(await canAccessLead(req.user, lead))) return resError(res, "Lead not found", 404);
 
     const { first_name, last_name, company, country, status_id, source_id, notes, note_datetime } = req.body;
+    const { completes_reminder, reminder } = req.body;
     const email = req.body.email === undefined ? undefined : normalizeEmail(req.body.email);
     const phone = req.body.phone === undefined ? undefined : normalizePhone(req.body.phone);
 
@@ -264,6 +280,21 @@ const updateLead = async (req, res) => {
       if (parsedNoteDateTime.getTime() > Date.now()) {
         return resError(res, "Note date/time cannot be in the future", 400);
       }
+    }
+
+    // "completes_reminder" is the time of the reminder this note answers.
+    if (completes_reminder) {
+      if (typeof notes !== "string" || !notes.trim()) return resError(res, "Write what happened first", 400);
+      if (lead.remind_at?.getTime() !== new Date(completes_reminder).getTime()) {
+        return resError(res, "This reminder was changed or already done", 409);
+      }
+      lead.set({ remind_at: null, reminder_note: null });
+    }
+
+    if (reminder) {
+      const { error, fields } = parseReminder(reminder, lead);
+      if (error) return resError(res, error, 400);
+      lead.set(fields);
     }
 
     lead.updated_by = req.user.id;
@@ -405,6 +436,69 @@ const deleteLeadNote = async (req, res) => {
   }
 };
 
+// A planned call is not a call yet, so changing a reminder leaves updated_at (the last contact) alone.
+const saveReminder = (lead, fields) =>
+  Lead.update({ ...fields, updated_at: col("updated_at") }, { where: { id: lead.id } });
+
+const setReminder = async (req, res) => {
+  try {
+    const lead = await Lead.findByPk(req.params.id);
+    if (!lead || !(await canAccessLead(req.user, lead))) return resError(res, "Lead not found", 404);
+
+    const { error, fields } = parseReminder(req.body, lead);
+    if (error) return resError(res, error, 400);
+
+    await saveReminder(lead, fields);
+    return resSuccess(res, fields);
+  } catch (err) {
+    console.error("SetReminder Error:", err);
+    return resError(res, "Internal server error", 500);
+  }
+};
+
+const removeReminder = async (req, res) => {
+  try {
+    const lead = await Lead.findByPk(req.params.id);
+    if (!lead || !(await canAccessLead(req.user, lead))) return resError(res, "Lead not found", 404);
+
+    // Otherwise removing it would be a way around writing what happened.
+    if (lead.remind_at && lead.remind_at.getTime() <= Date.now()) {
+      return resError(res, "This reminder is due. Mark it as done with a note, or snooze it.", 400);
+    }
+
+    await saveReminder(lead, { remind_at: null, reminder_note: null });
+    return resSuccess(res, { message: "Reminder removed" });
+  } catch (err) {
+    console.error("RemoveReminder Error:", err);
+    return resError(res, "Internal server error", 500);
+  }
+};
+
+// What the open CRM asks every minute: the user's own due reminders, and how many more there are today.
+const getMyReminders = async (req, res) => {
+  try {
+    const mine = (group) => ({ assignee_id: req.user.id, remind_at: reminderRange(group) });
+
+    const [{ count: overdue, rows: due }, today] = await Promise.all([
+      Lead.findAndCountAll({
+        where: mine("overdue"),
+        attributes: ["id", "first_name", "last_name", "phone", "remind_at", "reminder_note"],
+        order: [
+          ["remind_at", "ASC"],
+          ["id", "ASC"],
+        ],
+        limit: MAX_DUE_REMINDERS,
+      }),
+      Lead.count({ where: mine("today") }),
+    ]);
+
+    return resSuccess(res, { due, overdue, today });
+  } catch (err) {
+    console.error("GetMyReminders Error:", err);
+    return resError(res, "Internal server error", 500);
+  }
+};
+
 module.exports = {
   createLead,
   getLeads,
@@ -414,4 +508,7 @@ module.exports = {
   assignLead,
   updateLeadNote,
   deleteLeadNote,
+  setReminder,
+  removeReminder,
+  getMyReminders,
 };

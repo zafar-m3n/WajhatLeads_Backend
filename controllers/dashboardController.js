@@ -4,6 +4,7 @@ const { resSuccess, resError } = require("../utils/responseUtil");
 const { UNASSIGNED_LEADS, getVisibleUserIds } = require("../utils/accessUtil");
 const { UTC_OFFSET_HOURS, toDay, dayStart } = require("../utils/dateUtil");
 const { clamp } = require("../utils/pagingUtil");
+const { reminderRange } = require("../utils/reminderUtil");
 
 const MAX_RECENT = 50;
 
@@ -92,6 +93,8 @@ const getAdminSummary = async (req, res) => {
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
     const newThisWeek = await Lead.count({ where: { created_at: { [Op.gte]: sevenDaysAgo } } });
 
+    const overdueReminders = await Lead.count({ where: { remind_at: reminderRange("overdue") } });
+
     const rawStatusRows = await Lead.findAll({
       attributes: ["status_id", [fn("COUNT", col("id")), "count"]],
       group: ["status_id"],
@@ -120,6 +123,7 @@ const getAdminSummary = async (req, res) => {
       recentLeads,
       unassignedLeads,
       newThisWeek,
+      overdueReminders,
     });
   } catch (err) {
     console.error("Dashboard Admin Summary Error:", err);
@@ -129,7 +133,7 @@ const getAdminSummary = async (req, res) => {
 
 /**
  * GET /api/v1/dashboard/summary/manager?recentLimit=5
- * Returns: { self_leads, team_leads, leads_by_status, leads_by_member, recent_team_leads }
+ * Returns: { self_leads, team_leads, overdue_reminders, leads_by_status, leads_by_member, recent_team_leads }
  * NOTE: leads_by_member includes ALL team members (zero-filled).
  */
 const getManagerSummary = async (req, res) => {
@@ -141,9 +145,10 @@ const getManagerSummary = async (req, res) => {
     const assignee_ids = await getVisibleUserIds(req.user);
 
     // Counts
-    const [self_leads, team_leads, allStatuses, statusRows] = await Promise.all([
+    const [self_leads, team_leads, overdue_reminders, allStatuses, statusRows] = await Promise.all([
       Lead.count({ where: { assignee_id: manager_id } }),
       Lead.count({ where: { assignee_id: assignee_ids } }),
+      Lead.count({ where: { assignee_id: assignee_ids, remind_at: reminderRange("overdue") } }),
       LeadStatus.findAll({ attributes: ["id", "value", "label"], order: [["id", "ASC"]] }),
       Lead.findAll({
         attributes: ["status_id", [fn("COUNT", col("id")), "count"]],
@@ -200,6 +205,7 @@ const getManagerSummary = async (req, res) => {
     return resSuccess(res, {
       self_leads,
       team_leads,
+      overdue_reminders,
       leads_by_status: normalizeStatusBreakdown(allStatuses, statusRows),
       leads_by_member,
       recent_team_leads,

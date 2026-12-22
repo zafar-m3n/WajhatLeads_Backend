@@ -11,6 +11,9 @@ const {
   assignLead,
   updateLeadNote,
   deleteLeadNote,
+  setReminder,
+  removeReminder,
+  getMyReminders,
 } = require("../controllers/leadController");
 
 const authMiddleware = require("../middlewares/authMiddleware");
@@ -25,8 +28,11 @@ router.use(authMiddleware);
  * =============================
  */
 router.get("/", roleMiddleware(["admin", "manager", "sales_rep"]), getLeads);
+router.get("/reminders", roleMiddleware(["admin", "manager", "sales_rep"]), getMyReminders);
 router.get("/:id", roleMiddleware(["admin", "manager", "sales_rep"]), getLeadById);
 router.put("/:leadId/notes/:noteId", roleMiddleware(["admin", "manager", "sales_rep"]), updateLeadNote);
+router.put("/:id/reminder", roleMiddleware(["admin", "manager", "sales_rep"]), setReminder);
+router.delete("/:id/reminder", roleMiddleware(["admin", "manager", "sales_rep"]), removeReminder);
 
 /**
  * =============================
